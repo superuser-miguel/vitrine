@@ -2,10 +2,9 @@
 
 A living document for **design concepts and directions considered** — the
 "why / what-if" behind bigger ideas, captured so the reasoning survives even
-when the work isn't scheduled. Distinct from `PLAN.md` (the concrete roadmap and
-its §-numbered seams) and from `COMPETITIVE-LANDSCAPE.md` (where Vitrine sits
+when the work isn't scheduled. Distinct from `PLAN.md` (how Vitrine is built), `ROADMAP.md` (what comes next) and from `COMPETITIVE-LANDSCAPE.md` (where Vitrine sits
 among other tools). When a concept here graduates into planned work, it moves to
-`PLAN.md`; this file keeps the thinking.
+`ROADMAP.md` (and, once built, `PLAN.md`); this file keeps the thinking.
 
 ---
 

@@ -1,9 +1,9 @@
 # ROADMAP.md — Vitrine
 
 *The short, living answer to "what are we building, and what comes next?"
-`PLAN.md` holds the designs and the rationale; this file holds the goals and
-the order. Re-read this before picking the next piece of work. Update it when
-a release ships or a decision changes. Last revised 2026-11-19, at v0.4.1. A rewrite into charter, spec, workflow and plan is next (owner, 2026-11-18).*
+`PLAN.md` holds how Vitrine is built and why; this file holds what comes next and
+the order. "PLAN §N" below refers to the archived journal, `docs/history/PLAN-2026-07.md`. Re-read this before picking the next piece of work. Update it when
+a release ships or a decision changes. Last revised 2026-11-19, at v0.4.1. PLAN.md rewritten 2026-11-19; this file is next.*
 
 ---
 
@@ -172,7 +172,7 @@ gallery-dl helpers are the only overlap.
   Failures come back here as ISSUES entries.
 
 - Starting a session: read §1, §3, then the first unshipped row of §4.
-- Shipping a release: move its row into §3, bump the status note in `PLAN.md`,
+- Shipping a release: move its row into §3, update `PLAN.md` if the release changed how Vitrine is built,
   update the hub note in the vault.
 - Changing a decision: edit §7 and the affected row, in the same commit as the
   change, with a one-line "why".

@@ -16,7 +16,7 @@ catalog/tag layer keyed by content hash so ratings, tags, comments, and
 collections survive gallery-dl renames and moves.
 
 Rust · GTK4 · gtk-rs · libadwaita · Blueprint · glycin · SQLite · Flatpak.
-See [`PLAN.md`](PLAN.md) for the phased build plan.
+See [`PLAN.md`](PLAN.md) for how Vitrine is built and why.
 
 > **Status: v0.3.0.** Vitrine browses, views, indexes, reviews, organizes,
 > edits (non-destructively), and de-duplicates — all keyed to survive renames.
@@ -127,7 +127,7 @@ See [`PLAN.md`](PLAN.md) for the phased build plan.
 
 ## Roadmap
 
-See [`PLAN.md`](PLAN.md) for full specs, and the
+See [`ROADMAP.md`](ROADMAP.md) for what comes next, [`PLAN.md`](PLAN.md) for how it is built, and the
 [blog](https://superuser-miguel.github.io/vitrine/blog/) for the stories behind
 the hard parts.
 
