@@ -17,6 +17,10 @@ use std::sync::OnceLock;
 /// manifest, relative to `/app`).
 pub const HELPERS_ROOT: &str = "/app/helpers";
 
+/// The ImageMagick add-on's id in the software catalogue (its metainfo, in
+/// `build-aux/helpers/magick/`).
+pub const MAGICK_ADDON_ID: &str = "io.github.superuser_miguel.Vitrine.Helper.magick";
+
 /// The helpers found at launch.
 #[derive(Debug, Default)]
 pub struct Helpers {
@@ -28,7 +32,13 @@ pub struct Helpers {
 /// extensions at startup, so the answer can't change while the app runs.
 pub fn get() -> &'static Helpers {
     static HELPERS: OnceLock<Helpers> = OnceLock::new();
-    HELPERS.get_or_init(|| detect(Path::new(HELPERS_ROOT)))
+    HELPERS.get_or_init(|| {
+        // Dev aid: VITRINE_NO_HELPERS shows the app as it is without add-ons.
+        if std::env::var_os("VITRINE_NO_HELPERS").is_some() {
+            return Helpers::default();
+        }
+        detect(Path::new(HELPERS_ROOT))
+    })
 }
 
 /// Look for each known helper under `root`.

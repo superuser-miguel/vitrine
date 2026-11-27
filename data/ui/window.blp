@@ -15,6 +15,16 @@ menu primary_menu {
   }
 
   section {
+    // Colour tools: present only with the ImageMagick add-on (the action is
+    // not registered without it).
+    item {
+      label: _("P_rocess…");
+      action: "win.process";
+      hidden-when: "action-missing";
+    }
+  }
+
+  section {
     item {
       label: _("_Preferences");
       action: "win.preferences";

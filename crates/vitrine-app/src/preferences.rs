@@ -33,8 +33,60 @@ pub fn present(window: &VitrineWindow) {
 
     page.add(&roots_group(window));
     page.add(&cache_group(&dialog));
+    page.add(&addons_group(window));
     dialog.add(&page);
+    if std::env::var_os("VITRINE_PREFS").is_some() {
+        // Dev aid: the Add-ons group is at the bottom; bring it into view.
+        dialog.set_content_height(900);
+    }
     dialog.present(Some(window));
+}
+
+/// The "Add-ons" group: one row per optional helper, saying whether it is
+/// installed. A missing one can't be installed from inside the sandbox, so its
+/// button hands over to the software centre.
+fn addons_group(window: &VitrineWindow) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder()
+        .title(gettextrs::gettext("Add-ons"))
+        .description(gettextrs::gettext(
+            "Optional tools, installed separately. Vitrine notices them the next time it starts.",
+        ))
+        .build();
+
+    let installed = crate::helpers::get().magick.is_some();
+    let row = adw::ActionRow::builder()
+        .title(gettextrs::gettext("Colour Tools"))
+        .subtitle(if installed {
+            gettextrs::gettext("Uses ImageMagick · installed")
+        } else {
+            gettextrs::gettext("Uses ImageMagick · not installed")
+        })
+        .build();
+    if !installed {
+        let get = gtk::Button::builder()
+            .label(gettextrs::gettext("Get in Software"))
+            .valign(gtk::Align::Center)
+            .build();
+        get.connect_clicked(glib::clone!(
+            #[weak]
+            window,
+            move |_| {
+                let uri = format!("appstream://{}", crate::helpers::MAGICK_ADDON_ID);
+                gtk::UriLauncher::new(&uri).launch(
+                    Some(&window),
+                    gio::Cancellable::NONE,
+                    |result| {
+                        if let Err(e) = result {
+                            glib::g_warning!("vitrine", "couldn't open the software centre: {e}");
+                        }
+                    },
+                );
+            }
+        ));
+        row.add_suffix(&get);
+    }
+    group.add(&row);
+    group
 }
 
 /// The "Library Folders" group: an add-folder button in the header and one

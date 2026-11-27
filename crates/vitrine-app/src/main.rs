@@ -18,6 +18,7 @@ mod image_object;
 mod index;
 mod navigation;
 mod preferences;
+mod process;
 mod recipes;
 mod script;
 mod settings;
@@ -180,5 +181,8 @@ fn setup_actions(app: &adw::Application) {
     app.set_accels_for_action("app.about", &["F1"]);
     app.set_accels_for_action("win.preferences", &["<Ctrl>comma"]);
     app.set_accels_for_action("win.bookmark-current", &["<Ctrl>d"]);
+    // Only does anything when the colour-tools add-on is installed: the action
+    // doesn't exist otherwise.
+    app.set_accels_for_action("win.process", &["<Ctrl><Shift>p"]);
     app.set_accels_for_action("window.close", &["<Ctrl>w"]);
 }

@@ -242,6 +242,8 @@ mod imp {
         /// The lazily-built "Duplicates" page + its content box (rebuilt per scan).
         pub duplicates_page: RefCell<Option<adw::NavigationPage>>,
         pub duplicates_content: RefCell<Option<gtk::Box>>,
+        /// The lazily-built Process page (colour tools; add-on only).
+        pub process_view: RefCell<Option<Rc<crate::process::ProcessView>>>,
         /// Duplicate mode: false = exact (byte-identical), true = near (pHash).
         pub dedup_near: Cell<bool>,
         /// Bumped on every dedup scan so a slow off-thread result that finishes
@@ -399,6 +401,7 @@ mod imp {
                 drag_toast: RefCell::new(None),
                 duplicates_page: RefCell::new(None),
                 duplicates_content: RefCell::new(None),
+                process_view: RefCell::new(None),
                 dedup_near: Cell::new(false),
                 dedup_generation: Cell::new(0),
                 dedup_scope: RefCell::new(None),
@@ -622,6 +625,44 @@ impl VitrineWindow {
             }
         ));
         grid_view.add_controller(clear_click);
+
+        // Right-click an image → its menu. Like a file manager: a click on an
+        // image outside the selection selects just that one first, a click
+        // inside the selection keeps it.
+        let menu_click = gtk::GestureClick::new();
+        menu_click.set_button(gtk::gdk::BUTTON_SECONDARY);
+        menu_click.connect_pressed(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |gesture, _, x, y| {
+                let Some(view) = gesture.widget() else { return };
+                let cell = view.pick(x, y, gtk::PickFlags::DEFAULT).and_then(|w| {
+                    w.clone()
+                        .downcast::<VitrineGridCell>()
+                        .ok()
+                        .or_else(|| w.ancestor(VitrineGridCell::static_type()).and_downcast())
+                });
+                let Some(item) = cell.and_then(|c| c.item()) else {
+                    return;
+                };
+                if window.show_image_menu(&item, &view, x, y) {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                }
+            }
+        ));
+        grid_view.add_controller(menu_click);
+
+        // "Process…" needs something selected.
+        selection.connect_selection_changed(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_, _, _| window.update_process_action()
+        ));
+        selection.connect_items_changed(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_, _, _, _| window.update_process_action()
+        ));
 
         // Enter / double-click opens the viewer at that image.
         grid_view.connect_activate(glib::clone!(
@@ -1992,7 +2033,8 @@ impl VitrineWindow {
     ///   that are themselves async.
     fn begin_navigation(&self) -> u64 {
         let imp = self.imp();
-        if self.nav_stack_contains("viewer") {
+        // The Process view holds images of the location being left.
+        if self.nav_stack_contains("viewer") || self.nav_stack_contains(crate::process::TAG) {
             imp.nav_view.pop_to_tag("browser");
         }
         imp.load_generation.bump()
@@ -2438,6 +2480,110 @@ impl VitrineWindow {
                 }
             }
         ));
+    }
+
+    // --- process (colour tools) ----------------------------------------------
+
+    /// "Process…" is offered while at least one image is selected.
+    fn update_process_action(&self) {
+        let Some(action) = self
+            .lookup_action("process")
+            .and_downcast::<gio::SimpleAction>()
+        else {
+            return;
+        };
+        let any = self
+            .imp()
+            .selection
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| !s.selection().is_empty());
+        action.set_enabled(any);
+    }
+
+    /// The right-click menu of a grid image. Returns false when there is
+    /// nothing to offer (today: no add-on installed), leaving the click alone.
+    fn show_image_menu(&self, item: &ImageObject, anchor: &gtk::Widget, x: f64, y: f64) -> bool {
+        if self.lookup_action("process").is_none() {
+            return false;
+        }
+        let (Some(selection), Some(model)) = (self.imp().selection.borrow().clone(), self.model())
+        else {
+            return false;
+        };
+        let Some(position) = (0..model.n_items()).find(|&pos| {
+            model
+                .item(pos)
+                .is_some_and(|o| &o == item.upcast_ref::<glib::Object>())
+        }) else {
+            return false;
+        };
+        if !selection.is_selected(position) {
+            selection.select_item(position, true);
+        }
+
+        let menu = gio::Menu::new();
+        menu.append(Some(&gettextrs::gettext("_Process…")), Some("win.process"));
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_parent(anchor);
+        popover.set_has_arrow(false);
+        popover.set_halign(gtk::Align::Start);
+        popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        popover.connect_closed(|popover| {
+            // Unparent after the click has been delivered: the item's action
+            // fires as the popover closes.
+            let popover = popover.clone();
+            glib::idle_add_local_once(move || popover.unparent());
+        });
+        popover.popup();
+        if crate::debug::enabled() {
+            eprintln!(
+                "VDBG-PROCESS menu position={position} selected={}",
+                selection.selection().size()
+            );
+        }
+        true
+    }
+
+    /// Open the Process view on the images selected in the grid.
+    fn show_process(&self) {
+        let imp = self.imp();
+        // The shortcut works window-wide; the view starts from the grid only.
+        let on_grid = imp
+            .nav_view
+            .visible_page()
+            .and_then(|page| page.tag())
+            .is_some_and(|tag| tag == "browser");
+        let Some(model) = self.model() else { return };
+        if !on_grid {
+            return;
+        }
+        let targets: Vec<crate::process::Target> = self
+            .selected_positions()
+            .into_iter()
+            .filter_map(|pos| model.item(pos).and_downcast::<ImageObject>())
+            .filter_map(|item| {
+                Some(crate::process::Target {
+                    path: item.file().path()?,
+                    content_hash: item.content_hash(),
+                    orientation: item.orientation(),
+                    crop: item.crop(),
+                })
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let view = imp
+            .process_view
+            .borrow_mut()
+            .get_or_insert_with(|| Rc::new(crate::process::ProcessView::new()))
+            .clone();
+        view.set_targets(targets);
+        if crate::debug::enabled() {
+            eprintln!("VDBG-PROCESS open images={}", view.len());
+        }
+        imp.nav_view.push(view.page());
     }
 
     // --- duplicates ----------------------------------------------------------
@@ -3765,6 +3911,21 @@ impl VitrineWindow {
         ));
         self.add_action(&find_duplicates);
 
+        // Colour tools: the action exists only with the ImageMagick add-on, so
+        // its menu item (hidden-when action-missing), the right-click entry and
+        // the shortcut all vanish without it.
+        if crate::helpers::get().magick.is_some() {
+            let process = gio::SimpleAction::new("process", None);
+            process.set_enabled(false);
+            process.connect_activate(glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_, _| window.show_process()
+            ));
+            self.add_action(&process);
+            self.update_process_action();
+        }
+
         // Browse a folder by path — the viewer's Folder row activates this to
         // jump from an image to its containing folder in the grid.
         let browse_folder = gio::SimpleAction::new("browse-folder", Some(glib::VariantTy::STRING));
@@ -4460,6 +4621,29 @@ impl VitrineWindow {
         self.maybe_sorttest();
         self.maybe_tagtest();
         self.maybe_filtertest();
+        // Dev aid: VITRINE_PREFS opens Preferences.
+        if std::env::var_os("VITRINE_PREFS").is_some() {
+            glib::timeout_add_seconds_local_once(
+                1,
+                glib::clone!(
+                    #[weak(rename_to = window)]
+                    self,
+                    move || crate::preferences::present(&window)
+                ),
+            );
+        }
+        // Dev aid: VITRINE_PROCESS=<n> selects the first n images and opens the
+        // Process view; VITRINE_PROCESS=menu opens the right-click menu instead.
+        if let Ok(what) = std::env::var("VITRINE_PROCESS") {
+            glib::timeout_add_seconds_local_once(
+                1,
+                glib::clone!(
+                    #[weak(rename_to = window)]
+                    self,
+                    move || window.process_dev_aid(&what)
+                ),
+            );
+        }
         if std::env::var_os("VITRINE_DUPES").is_some() {
             glib::timeout_add_seconds_local_once(
                 1,
@@ -4844,6 +5028,35 @@ impl VitrineWindow {
                 }
             ),
         );
+    }
+
+    fn process_dev_aid(&self, what: &str) {
+        let (Some(selection), Some(view)) = (
+            self.imp().selection.borrow().clone(),
+            self.imp().grid_view.borrow().clone(),
+        ) else {
+            return;
+        };
+        if what == "menu" {
+            // The second image, with the first two selected: a click inside
+            // the selection must keep both.
+            selection.select_range(0, 2, true);
+            let item = selection.item(1).and_downcast::<ImageObject>();
+            let shown =
+                item.is_some_and(|item| self.show_image_menu(&item, view.upcast_ref(), 60.0, 60.0));
+            eprintln!("VDBG-PROCESS menu shown={shown}");
+            return;
+        }
+        let n = what
+            .parse::<u32>()
+            .unwrap_or(u32::MAX)
+            .min(selection.n_items());
+        if n > 0 {
+            selection.select_range(0, n, true);
+        }
+        let enabled = self.lookup_action("process").map(|a| a.is_enabled());
+        eprintln!("VDBG-PROCESS action={enabled:?} selected={n}");
+        gtk::prelude::ActionGroupExt::activate_action(self, "process", None);
     }
 
     /// Dev aid: if `VITRINE_SHOT=/path.png` is set, snapshot the window (after a
