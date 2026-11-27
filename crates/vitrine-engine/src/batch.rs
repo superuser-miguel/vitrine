@@ -288,6 +288,35 @@ pub fn preview(
     }
 }
 
+/// magick's warning that the source is damaged, if it gave one: the run
+/// "succeeded", but on a file whose data ended early or didn't decode cleanly.
+/// Only warnings that say so count. The many harmless ones (an odd colour
+/// profile, an unknown tag, a deprecated option) leave the result alone.
+fn damage_warning(stderr: &[u8]) -> Option<String> {
+    const DAMAGE: &[&str] = &[
+        "premature end",
+        "corrupt",
+        "truncated",
+        "unexpected end",
+        "extraneous bytes",
+        "not enough image data",
+        "insufficient image data",
+        "read error",
+        "bad huffman",
+        "invalid sos",
+        "crc error",
+    ];
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .map(str::trim)
+        .filter(|l| l.contains("@ warning/"))
+        .find(|l| {
+            let lower = l.to_ascii_lowercase();
+            DAMAGE.iter().any(|k| lower.contains(k))
+        })
+        .map(|l| first_line(l.as_bytes()))
+}
+
 fn process(
     job: &Job,
     item: &Item,
@@ -377,6 +406,10 @@ fn process(
     let result = spawn.command(&args, src, Some(&out_dir)).output();
     let cleanup = |reason: String, read: bool| {
         std::fs::remove_file(&temp).ok();
+        // The original is still in place, so its copy would only be clutter.
+        if let Some(b) = &backup {
+            std::fs::remove_file(b).ok();
+        }
         if read {
             read_err(reason)
         } else {
@@ -404,7 +437,13 @@ fn process(
             .any(|k| l.contains(k));
             return cleanup(reason, is_read);
         }
-        Ok(_) => {}
+        // magick decodes what it can of a damaged file, warns, and exits 0 with a
+        // picture that is partly grey or noise. That is not a result to keep.
+        Ok(out) => {
+            if let Some(reason) = damage_warning(&out.stderr) {
+                return cleanup(reason, true);
+            }
+        }
     }
     match std::fs::metadata(&temp) {
         Ok(m) if m.len() > 0 => {}
@@ -536,6 +575,111 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| is_temp_name(n))
             .collect()
+    }
+
+    #[test]
+    fn only_warnings_about_damage_count() {
+        let w = |s: &str| damage_warning(s.as_bytes());
+        assert_eq!(
+            w("magick: Premature end of JPEG file `/a/b.jpg' @ warning/jpeg.c/JPEGWarningHandler/670.\n"),
+            Some("Premature end of JPEG file".into())
+        );
+        assert_eq!(
+            w("F: Not sharing \"/x\" with sandbox\nmagick: Corrupt JPEG data: 500 extraneous bytes before marker 0xd9 `/a/b.jpg' @ warning/jpeg.c/JPEGWarningHandler/670.\n"),
+            Some("Corrupt JPEG data: 500 extraneous bytes before marker 0xd9".into())
+        );
+        // harmless warnings leave the result alone
+        assert_eq!(
+            w("magick: iCCP: known incorrect sRGB profile `/a/b.png' @ warning/png.c/MagickPNGWarningHandler/1526.\n"),
+            None
+        );
+        assert_eq!(
+            w("magick: Unknown field with tag 59932 (0xea1c) encountered. `TIFFReadDirectory' @ warning/tiff.c/TIFFWarnings/960.\n"),
+            None
+        );
+        // an error line is the failing exit status's business, not this check's
+        assert_eq!(
+            w("magick: corrupt image `/a/b.png' @ error/png.c/ReadPNGImage/4000.\n"),
+            None
+        );
+        assert_eq!(w(""), None);
+    }
+
+    /// A damaged file magick still "converts" is a failure, and leaves nothing.
+    #[test]
+    fn a_damaged_file_magick_tolerates_is_not_saved() {
+        let Some(m) = magick() else {
+            eprintln!("SKIPPED: no magick");
+            return;
+        };
+        let dir = scratch("damaged");
+        let src = dir.join("in");
+        std::fs::create_dir_all(&src).unwrap();
+        let good = src.join("good.jpg");
+        image(&good, 320, 240, 5);
+        // the picture's second half is missing: decodes, with a warning
+        let cut = src.join("cut.jpg");
+        image(&cut, 320, 240, 7);
+        let bytes = std::fs::read(&cut).unwrap();
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+        // a real header, then noise
+        let noise = src.join("noise.jpg");
+        let mut b = bytes[..bytes.len() / 3].to_vec();
+        b.extend((0..2000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8));
+        std::fs::write(&noise, &b).unwrap();
+
+        for destination in [
+            Destination::Folder(dir.join("out")),
+            Destination::Replace {
+                backups: Backups::Beside,
+            },
+        ] {
+            let before: Vec<Vec<u8>> = [&good, &cut, &noise]
+                .iter()
+                .map(|p| std::fs::read(p).unwrap())
+                .collect();
+            let job = Job {
+                items: vec![item(&good), item(&cut), item(&noise)],
+                recipe: vec!["-modulate".into(), "110,120,100".into()],
+                destination: destination.clone(),
+                format: Format::Keep,
+                include_edits: true,
+                keep_metadata: true,
+                workers: 2,
+            };
+            let out = run(
+                &job,
+                &Direct(m.clone()),
+                &AtomicBool::new(false),
+                &|_, _| {},
+            );
+            assert!(matches!(out[0], Outcome::Done { .. }), "{:?}", out[0]);
+            for o in &out[1..] {
+                assert!(matches!(o, Outcome::CouldntRead { .. }), "{o:?}");
+            }
+            // the damaged originals are byte for byte what they were
+            assert_eq!(std::fs::read(&cut).unwrap(), before[1]);
+            assert_eq!(std::fs::read(&noise).unwrap(), before[2]);
+            match destination {
+                Destination::Folder(out_dir) => {
+                    let names: Vec<_> = std::fs::read_dir(&out_dir)
+                        .unwrap()
+                        .map(|e| e.unwrap().file_name().into_string().unwrap())
+                        .collect();
+                    assert_eq!(names, ["good.jpg"], "only the good file has a result");
+                }
+                _ => {
+                    // replaced the good one; backed up only what it replaced
+                    assert_ne!(std::fs::read(&good).unwrap(), before[0]);
+                    let names: Vec<_> = std::fs::read_dir(src.join(BACKUP_FOLDER))
+                        .unwrap()
+                        .map(|e| e.unwrap().file_name().into_string().unwrap())
+                        .collect();
+                    assert_eq!(names, ["good.jpg"]);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The preview's pixels are the pixels of the same command typed by hand.
