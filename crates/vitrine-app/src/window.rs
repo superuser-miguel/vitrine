@@ -3791,9 +3791,10 @@ impl VitrineWindow {
     /// Write XMP sidecar files (`photo.jpg.xmp`) for the current selection — or
     /// the whole visible grid if nothing is selected — so other photo tools can
     /// read Vitrine's ratings, comments, and tags. Non-destructive: originals
-    /// are never touched.
+    /// are never touched, and neither is a sidecar another program wrote
+    /// (darktable keeps its edit history under the same name, V-51).
     fn write_xmp_sidecars(&self) {
-        use vitrine_engine::sidecar_path;
+        use vitrine_engine::{write_sidecar, SidecarOutcome};
 
         // The images to export: the selection, or everything if none is selected.
         let items: Vec<(String, PathBuf)> = {
@@ -3831,25 +3832,27 @@ impl VitrineWindow {
         };
 
         let mut written = 0usize;
-        let mut skipped = 0usize;
+        let mut kept = 0usize;
+        let mut failed = 0usize;
         for (hash, path) in &items {
             let Ok(meta) = db.xmp_for_hash(hash) else {
+                failed += 1;
                 continue;
             };
             if meta.is_empty() {
-                skipped += 1;
                 continue;
             }
-            if std::fs::write(sidecar_path(path), meta.to_packet()).is_ok() {
-                written += 1;
+            match write_sidecar(path, &meta) {
+                Ok(SidecarOutcome::Written) => written += 1,
+                Ok(SidecarOutcome::KeptForeign) => kept += 1,
+                Err(e) => {
+                    failed += 1;
+                    glib::g_warning!("vitrine", "XMP sidecar for {}: {e}", path.display());
+                }
             }
         }
 
-        self.toast(&match (written, skipped) {
-            (0, _) => "No ratings, comments, or tags to export".to_string(),
-            (1, _) => "Wrote 1 XMP sidecar".to_string(),
-            (n, _) => format!("Wrote {n} XMP sidecars"),
-        });
+        self.toast(&sidecar_summary(written, kept, failed));
     }
 
     /// Enqueue a library root for background indexing (used by Preferences).
@@ -5147,6 +5150,33 @@ async fn collect_images(folder: &gio::File) -> Result<Vec<ImageObject>, glib::Er
     Ok(items)
 }
 
+/// The toast after "Write Metadata Sidecars": what was written, what was left
+/// alone because another program owns it, and what failed.
+fn sidecar_summary(written: usize, kept: usize, failed: usize) -> String {
+    let mut parts = Vec::new();
+    match written {
+        0 => {}
+        1 => parts.push("Wrote 1 XMP sidecar".to_string()),
+        n => parts.push(format!("Wrote {n} XMP sidecars")),
+    }
+    match kept {
+        0 => {}
+        1 => parts.push("left 1 from another app untouched".to_string()),
+        n => parts.push(format!("left {n} from other apps untouched")),
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    if parts.is_empty() {
+        return "No ratings, comments, or tags to export".to_string();
+    }
+    let mut text = parts.join(" · ");
+    if let Some(first) = text.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5177,5 +5207,23 @@ mod tests {
             0,
             "tie between 128/176 goes smaller"
         );
+    }
+
+    #[test]
+    fn sidecar_summary_says_what_was_left_alone() {
+        assert_eq!(
+            sidecar_summary(0, 0, 0),
+            "No ratings, comments, or tags to export"
+        );
+        assert_eq!(sidecar_summary(1, 0, 0), "Wrote 1 XMP sidecar");
+        assert_eq!(
+            sidecar_summary(3, 2, 0),
+            "Wrote 3 XMP sidecars · left 2 from other apps untouched"
+        );
+        assert_eq!(
+            sidecar_summary(0, 1, 0),
+            "Left 1 from another app untouched"
+        );
+        assert_eq!(sidecar_summary(0, 0, 2), "2 failed");
     }
 }

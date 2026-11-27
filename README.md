@@ -105,7 +105,8 @@ See [`PLAN.md`](PLAN.md) for how Vitrine is built and why.
 - **XMP sidecar export** — write `photo.jpg.xmp` sidecars (`xmp:Rating` /
   `dc:description` / `dc:subject`) for the selection so digiKam, darktable,
   Lightroom, and XnView read Vitrine's ratings, comments, and tags.
-  Non-destructive: originals are never rewritten.
+  Non-destructive: originals are never rewritten, and a sidecar another
+  program already wrote (darktable's edit history) is left untouched.
 - **Preferences** for library roots and the thumbnail-cache budget.
 
 ## Screenshots

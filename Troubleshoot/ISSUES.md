@@ -1105,7 +1105,7 @@ hash and survive any cleanup. Whether to retire them is the owner's call.
 
 ---
 
-### V-51 · "Write Metadata Sidecars" overwrites darktable's sidecars · `CONFIRMED` (by reading the code) · **OPEN**
+### V-51 · "Write Metadata Sidecars" overwrote darktable's sidecars · `CONFIRMED` (by reading the code) · **FIXED** 2026-11-27 (unreleased)
 
 Found 2026-11-27 while reviewing the darktable-cli concept. `sidecar_path`
 (`vitrine-engine/src/xmp.rs`) names the file `<full name>.xmp`, e.g.
@@ -1117,10 +1117,17 @@ history (`darktable:history`). Priority 1 (never lose what the user recorded),
 even though it only bites when both tools are used on the same files. Not
 observed in use. The same write is also non-atomic, and failures are silent.
 
-> **Fix (not started):** never replace a sidecar that holds anything Vitrine
-> didn't write: merge Vitrine's three fields (`xmp:Rating`, `dc:description`,
-> `dc:subject`) into an existing packet, or skip it and say so in the toast.
-> Write to a temp file and rename. Needed before any darktable add-on work.
+> **Fix:** `write_sidecar` (`vitrine-engine/src/xmp.rs`) replaces a sidecar
+> only when it is an untouched Vitrine packet: Vitrine's toolkit stamp and no
+> namespace beyond its own four. Anything else on that path (darktable,
+> digiKam, unreadable, a symlink) is left exactly as it is and counted in the
+> toast: "Wrote 3 XMP sidecars · left 2 from other apps untouched". Writes go
+> through a synced temp file; a new sidecar is placed with a no-replace link,
+> so one that appears mid-write also survives. Failures are counted and logged.
+> Skipping was chosen over merging: a merge has to rewrite another program's
+> file, and darktable stores `xmp:Rating` as an attribute that a text merge
+> would get wrong. Merging is a question for the darktable add-on.
+> Tests: `a_darktable_sidecar_is_never_touched` and four beside it.
 
 ---
 

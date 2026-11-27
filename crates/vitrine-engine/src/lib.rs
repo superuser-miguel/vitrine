@@ -64,7 +64,7 @@ pub use query::{Direction, Query, SortKey};
 pub use resize::{crop_rgba, encode_baked, orient_rgba, resize_rgba};
 pub use scanner::{classify, walk_images, walk_library, Change, Reconcile, ScannedFile, Walk};
 pub use tags::Tag;
-pub use xmp::{sidecar_path, XmpMetadata};
+pub use xmp::{sidecar_path, write_sidecar, SidecarOutcome, XmpMetadata};
 
 pub use lru::SizedLru;
 pub use thumbnail_cache::{cache_key, relative_path, ThumbBucket};
