@@ -42,6 +42,9 @@ pub struct Places {
     pub suffix: String,
     /// `beach.jpg → beach-adjust-colours.jpg`, from the first image.
     pub beside_example: String,
+    /// The first image's name split at its extension (`beach`, `.jpg`).
+    first_stem: String,
+    first_ext: String,
 }
 
 impl Places {
@@ -59,7 +62,26 @@ impl Places {
             new_folder: first.parent().unwrap_or(Path::new("/")).join(NEW_FOLDER),
             beside_example: format!("{stem}{ext} → {stem}{suffix}{ext}"),
             suffix,
+            first_stem: stem,
+            first_ext: ext,
         }
+    }
+
+    /// The "next to the originals" example for Format-list row `format`:
+    /// `beach.jpg → beach-convert.avif` once a format is chosen.
+    pub fn beside_example_as(&self, format: u32) -> String {
+        let ext = match format {
+            1 => ".jpg",
+            2 => ".png",
+            3 => ".webp",
+            4 => ".avif",
+            5 => ".jxl",
+            _ => self.first_ext.as_str(),
+        };
+        format!(
+            "{}{} → {}{}{ext}",
+            self.first_stem, self.first_ext, self.first_stem, self.suffix
+        )
     }
 }
 
@@ -84,7 +106,9 @@ pub fn suffix_for(recipe: &str) -> String {
 }
 
 /// The dialog's choices as the runner's terms. `destination`: 0 new folder,
-/// 1 next to the originals, 2 replace. Replacing always includes the stored
+/// 1 next to the originals, 2 replace. `format` is the row of the Format list:
+/// keep, JPEG, PNG, WebP, AVIF, JPEG XL (all formats the add-on writes and
+/// Vitrine itself shows). Replacing always includes the stored
 /// rotations and crops: the index drops those instructions when a file is
 /// replaced, so leaving them out of the pixels would lose them.
 pub fn choice(
@@ -110,6 +134,8 @@ pub fn choice(
             1 => Format::Jpeg,
             2 => Format::Png,
             3 => Format::Webp,
+            4 => Format::Avif,
+            5 => Format::Jxl,
             _ => Format::Keep,
         },
         include_edits: include_edits || replace,
@@ -166,6 +192,7 @@ pub fn present_options(
         ),
     ];
     let mut radios: Vec<gtk::CheckButton> = Vec::new();
+    let mut beside_row: Option<adw::ActionRow> = None;
     for (row_title, subtitle) in rows {
         let radio = gtk::CheckButton::builder()
             .valign(gtk::Align::Center)
@@ -181,6 +208,9 @@ pub fn present_options(
             .build();
         row.add_prefix(&radio);
         where_group.add(&row);
+        if radios.len() == 1 {
+            beside_row = Some(row);
+        }
         radios.push(radio);
     }
 
@@ -192,6 +222,8 @@ pub fn present_options(
             "JPEG",
             "PNG",
             "WebP",
+            "AVIF",
+            "JPEG XL",
         ]))
         .build();
     let edits = adw::SwitchRow::builder()
@@ -206,6 +238,13 @@ pub fn present_options(
         .title(gettextrs::gettext("Tag the results (empty for no tag)"))
         .text(DEFAULT_TAG)
         .build();
+    // The example under "Next to the Originals" follows the chosen format.
+    if let Some(row) = beside_row {
+        let places = places.clone();
+        format.connect_selected_notify(move |format| {
+            row.set_subtitle(&places.beside_example_as(format.selected()));
+        });
+    }
     how_group.add(&format);
     how_group.add(&edits);
     how_group.add(&metadata);
@@ -515,6 +554,16 @@ mod tests {
         assert_eq!(p.beside_example, "beach.jpg → beach-adjust-colours.jpg");
         let bare = Places::of("Levels", Path::new("/x/scan"));
         assert_eq!(bare.beside_example, "scan → scan-levels");
+        // the example follows the chosen format; "keep" is the file's own
+        assert_eq!(p.beside_example_as(0), p.beside_example);
+        assert_eq!(
+            p.beside_example_as(4),
+            "beach.jpg → beach-adjust-colours.avif"
+        );
+        assert_eq!(
+            p.beside_example_as(5),
+            "beach.jpg → beach-adjust-colours.jxl"
+        );
     }
 
     #[test]
@@ -533,6 +582,8 @@ mod tests {
             }
         );
         assert_eq!(c.format, Format::Webp);
+        assert_eq!(choice(&p, 0, 4, true, true, "").format, Format::Avif);
+        assert_eq!(choice(&p, 0, 5, true, true, "").format, Format::Jxl);
         assert!(!c.include_edits && !c.keep_metadata);
         assert_eq!(c.tag, None);
     }

@@ -60,6 +60,8 @@ pub enum Format {
     Jpeg,
     Png,
     Webp,
+    Avif,
+    Jxl,
 }
 
 impl Format {
@@ -69,6 +71,8 @@ impl Format {
             Format::Jpeg => "jpg",
             Format::Png => "png",
             Format::Webp => "webp",
+            Format::Avif => "avif",
+            Format::Jxl => "jxl",
         }
     }
 }
@@ -678,6 +682,52 @@ mod tests {
                     assert_eq!(names, ["good.jpg"]);
                 }
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every format Apply offers comes out as that format, under its extension.
+    #[test]
+    fn each_offered_format_is_really_written() {
+        let Some(m) = magick() else {
+            eprintln!("SKIPPED: no magick");
+            return;
+        };
+        let dir = scratch("formats");
+        let a = dir.join("beach.jpg");
+        image(&a, 64, 48, 3);
+        for (format, ext, magick_name) in [
+            (Format::Jpeg, "jpg", "JPEG"),
+            (Format::Png, "png", "PNG"),
+            (Format::Webp, "webp", "WEBP"),
+            (Format::Avif, "avif", "AVIF"),
+            (Format::Jxl, "jxl", "JXL"),
+        ] {
+            let mut j = job(vec![item(&a)], Destination::Folder(dir.join(ext)));
+            j.format = format;
+            j.recipe = vec!["-quality".into(), "90".into()];
+            let res = run(&j, &Direct(m.clone()), &AtomicBool::new(false), &|_, _| {});
+            let Outcome::Done { output, .. } = &res[0] else {
+                panic!("{format:?}: {res:?}")
+            };
+            assert_eq!(
+                output.file_name().unwrap().to_string_lossy(),
+                format!("beach.{ext}")
+            );
+            // what the file is, read from its bytes rather than its name
+            let named = dir.join(format!("as-{ext}"));
+            std::fs::copy(output, &named).unwrap();
+            let id = Command::new(&m)
+                .args(["identify", "-format", "%m %w %h"])
+                .arg(&named)
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&id.stdout).trim(),
+                format!("{magick_name} 64 48"),
+                "{format:?}: {}",
+                String::from_utf8_lossy(&id.stderr)
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
