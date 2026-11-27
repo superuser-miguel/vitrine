@@ -1,0 +1,108 @@
+# DEVEL manifest — house rule (vault "Flatpak dev builds - house rules"):
+# dev/test builds carry their own app id (…Vitrine.Devel), the SAME runtime as
+# the release, install BESIDE the released Vitrine with their own data dir and
+# settings, and are removed when done:
+#   flatpak-builder --user --install --force-clean --state-dir=.flatpak-builder \
+#       build-dir-devel build-aux/io.github.superuser_miguel.Vitrine.Devel.yml
+#   flatpak uninstall --user io.github.superuser_miguel.Vitrine.Devel
+# Keep in step with io.github.superuser_miguel.Vitrine.yml (only id + profile differ).
+# The add-on extension point keeps the release name so installed helpers
+# (…Vitrine.Helper.magick) mount here too.
+# Flatpak manifest — Vitrine (GTK4/libadwaita image browser, Rust/gtk4-rs).
+#
+# Build & run (local dev iteration), WITHOUT installing — the installed app is
+# the published one from vitrine-repo and stays untouched:
+#   build-aux/run-dev.sh              # build into build-dir, then run it
+#   build-aux/run-dev.sh --no-build   # run the last build
+#   build-aux/debug-run.sh --dev      # same, with the debug HUD + a log
+#
+# Sandbox posture is PLAN.md §4 (exact, complete set). Do NOT add
+# --filesystem=host, ever. Extra image roots are granted at runtime via the
+# FileChooser portal with persistence.
+
+id: io.github.superuser_miguel.Vitrine.Devel
+runtime: org.gnome.Platform
+runtime-version: '50'        # current stable GNOME runtime at scaffold time
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: vitrine
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/vitrine/cargo
+  # LOCAL dev iteration only (lets cargo hit crates.io during the build).
+  # Flathub forbids build-time network — before submission, vendor the crate
+  # graph (see the app module) and DELETE this build-arg.
+  build-args:
+    - --share=network
+
+finish-args:
+  # -- display / input ------------------------------------------------------
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri                       # GPU rendering for GTK4/GSK + glycin
+
+  # -- filesystem (PLAN §4) -------------------------------------------------
+  - --filesystem=xdg-pictures          # the one deliberate static root
+  - --filesystem=xdg-cache/thumbnails:create   # shared freedesktop thumb cache
+
+  # NOTE deliberately ABSENT (portals-first — see PLAN §4):
+  #   --filesystem=home / host  -> additional roots flow through the
+  #                                FileChooser portal (persisted as doc-portal
+  #                                paths in config).
+
+# Add-on helpers (PLAN §16.1): external tools ship as Flatpak extensions of
+# Vitrine from vitrine-repo, mounted at /app/helpers/<name>. Installed only
+# when the user asks (GNOME Software's Add-ons, or `flatpak install`), and
+# removed with the app. The first is ImageMagick for the colour tools
+# (build-aux/helpers/magick). An empty point costs nothing.
+add-extensions:
+  io.github.superuser_miguel.Vitrine.Helper:
+    directory: helpers
+    subdirectories: true
+    no-autodownload: true
+    autodelete: true
+
+modules:
+  # ---------------------------------------------------------------- blueprint
+  # Compiles .blp UI files at build time; not needed at runtime.
+  - name: blueprint-compiler
+    buildsystem: meson
+    cleanup: ['*']
+    sources:
+      - type: git
+        url: https://gitlab.gnome.org/GNOME/blueprint-compiler.git
+        tag: v0.18.0
+
+  # ---------------------------------------------------------------- the app
+  # Meson drives the build and invokes cargo (GNOME Builder Rust-template
+  # pattern) so Blueprint compilation, GResource bundling, desktop/metainfo
+  # install, and the cargo build all live in one build system.
+  - name: vitrine
+    buildsystem: meson
+    config-opts:
+      - -Dprofile=development
+    post-install:
+      # The add-on extension point's mount point: Flatpak mounts helpers onto
+      # it but cannot create it inside the read-only /app.
+      - install -d ${FLATPAK_DEST}/helpers
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - target
+          - builddir
+          - build-dir
+          - build-dir-devel
+          - build-dir-release
+          - .flatpak-builder
+          - .git
+      # For Flathub (offline builds), vendor the crate graph and REMOVE the
+      # --share=network build-arg above, then set -Doffline=true. Generate with
+      # flatpak-builder-tools:
+      #   python3 flatpak-cargo-generator.py Cargo.lock -o build-aux/cargo-sources.json
+      # then add:
+      # - cargo-sources.json

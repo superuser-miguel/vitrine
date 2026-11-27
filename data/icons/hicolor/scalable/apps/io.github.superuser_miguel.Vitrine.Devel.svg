@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Development builds: the release icon on a grey tile with construction
+       stripes, so the two can be told apart in the app grid (same scheme as
+       Septima's Devel icon). No clipPath or mask, like the release icon: the
+       stripe band is a path that follows the tile's bottom corners. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8d8d99"/>
+      <stop offset="1" stop-color="#55555f"/>
+    </linearGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd98a"/>
+      <stop offset="1" stop-color="#ff9d6c"/>
+    </linearGradient>
+    <pattern id="stripes" width="20" height="20" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="10" height="20" fill="#f5c211"/>
+      <rect x="10" width="10" height="20" fill="#2e2e36"/>
+    </pattern>
+  </defs>
+
+  <!-- app tile -->
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="url(#tile)"/>
+  <!-- construction band along the bottom edge -->
+  <path d="M9.37 104 H118.63 A24 24 0 0 1 96 120 H32 A24 24 0 0 1 9.37 104 Z" fill="url(#stripes)"/>
+
+  <!-- white showcase frame -->
+  <rect x="22" y="22" width="84" height="76" rx="14" fill="#ffffff"/>
+
+  <!-- the image on display -->
+  <rect x="31" y="31" width="66" height="58" fill="url(#sky)"/>
+  <circle cx="52" cy="50" r="11" fill="#fff4d6"/>
+  <path d="M31 89 V70 C48 58 55 70 64 66 C76 61 84 74 97 68 V89 Z" fill="#db5a8f"/>
+  <polygon points="48,31 64,31 48,89 32,89" fill="#ffffff" opacity="0.20"/>
+</svg>

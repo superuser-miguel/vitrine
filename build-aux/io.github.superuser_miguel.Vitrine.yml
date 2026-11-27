@@ -86,6 +86,8 @@ modules:
           - target
           - builddir
           - build-dir
+          - build-dir-devel
+          - build-dir-release
           - .flatpak-builder
           - .git
       # For Flathub (offline builds), vendor the crate graph and REMOVE the

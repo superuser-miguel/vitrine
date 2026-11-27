@@ -1,0 +1,98 @@
+#!/bin/sh
+# Run an installed Vitrine on a display nobody is looking at, for screenshots
+# and GUI checks (house rule: test windows never open on the user's screen).
+#
+# A Wayland client cannot choose which monitor it lands on, so the app is given
+# a compositor of its own: mutter, headless, one virtual monitor, on a private
+# session bus and runtime dir. Nothing is drawn anywhere. Adapted from
+# Foresight's build-aux/selftest-headless.sh (same gotchas, same cleanup).
+#
+# Usage:
+#   build-aux/headless.sh [--app ID] [--share DIR]... [--env K=V]... [--size WxH] [-- APP ARGS]
+#
+#   --app ID     the installed app to run; defaults to the release id (house
+#                rule for tools that drive an installed app). For dev work pass
+#                io.github.superuser_miguel.Vitrine.Devel
+#   --share DIR  give the app this folder for the run (fixtures), read-write
+#   --env K=V    set in the app's environment (VITRINE_SHOT=…, VITRINE_* hooks)
+#   APP ARGS     e.g. a folder to open
+#
+# Example (screenshot of a fixture folder with the dev build):
+#   build-aux/headless.sh --app io.github.superuser_miguel.Vitrine.Devel \
+#       --share "$PWD/target/fixtures" --share "$PWD/target/shots" \
+#       --env VITRINE_SHOT="$PWD/target/shots/grid.png" -- "$PWD/target/fixtures"
+# The screenshot is written by the sandboxed app, so its folder must be one of
+# the --share folders (and exist); anywhere else the app exits 0 with no file.
+#
+# Exit status is the app's.
+set -eu
+
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+APP=io.github.superuser_miguel.Vitrine
+SIZE=1280x800
+FLAGS=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --app) APP="$2"; shift 2 ;;
+        --share) FLAGS="$FLAGS --filesystem=$2"; shift 2 ;;
+        --env) FLAGS="$FLAGS --env=$2"; shift 2 ;;
+        --size) SIZE="$2"; shift 2 ;;
+        --) shift; break ;;
+        *) echo "unknown option $1 (see the header of $0)" >&2; exit 2 ;;
+    esac
+done
+command -v mutter >/dev/null || { echo "mutter not found" >&2; exit 1; }
+flatpak info "$APP" >/dev/null 2>&1 || { echo "$APP is not installed" >&2; exit 1; }
+
+# The runtime dir has to be SHORT: flatpak's session helper puts a p11-kit
+# socket at <runtime>/.flatpak-helper/pkcs11-flatpak-<pid>, and a Unix socket
+# path over 107 bytes cannot be bound. Under target/ it was 110 and the app
+# died with "bwrap: Can't find source path …pkcs11-flatpak-…".
+WORK="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/vitrine-hl.XXXXXX")"
+mkdir -p "$WORK/run"
+chmod 700 "$WORK/run"
+# The private session bus starts a document portal and gvfs, which FUSE-mount
+# under the runtime dir and are still letting go when the session ends:
+# unmount what is left, retry the removal, and never let this decide the status.
+cleanup() {
+    for mount in "$WORK/run/doc" "$WORK/run/gvfs"; do
+        fusermount3 -uz "$mount" 2>/dev/null || true
+    done
+    n=0
+    until rm -rf "$WORK" 2>/dev/null || [ "$n" -ge 30 ]; do
+        n=$((n + 1))
+        sleep 0.1
+    done
+}
+trap cleanup EXIT
+
+export XDG_RUNTIME_DIR="$WORK/run"
+export HEADLESS_APP="$APP" HEADLESS_FLAGS="$FLAGS" HEADLESS_SIZE="$SIZE"
+unset DISPLAY WAYLAND_DISPLAY
+
+# Not `exec`: the trap has to outlive the run.
+status=0
+# shellcheck disable=SC2016  # expanded by the inner shell, on purpose
+dbus-run-session -- sh -c '
+    mutter --headless --no-x11 --wayland-display=vitrine-headless \
+        --virtual-monitor "$HEADLESS_SIZE" >"$XDG_RUNTIME_DIR/mutter.log" 2>&1 &
+    compositor=$!
+    n=0
+    while [ ! -S "$XDG_RUNTIME_DIR/vitrine-headless" ]; do
+        n=$((n + 1))
+        if [ "$n" -gt 100 ] || ! kill -0 "$compositor" 2>/dev/null; then
+            echo "the headless compositor did not start:" >&2
+            cat "$XDG_RUNTIME_DIR/mutter.log" >&2
+            exit 1
+        fi
+        sleep 0.1
+    done
+    status=0
+    # shellcheck disable=SC2086  # FLAGS is a list of words on purpose
+    WAYLAND_DISPLAY=vitrine-headless flatpak run --nosocket=x11 --nosocket=fallback-x11 --no-a11y-bus \
+        --env=GDK_BACKEND=wayland --env=GTK_A11Y=none $HEADLESS_FLAGS "$HEADLESS_APP" "$@" || status=$?
+    kill "$compositor" 2>/dev/null
+    wait "$compositor" 2>/dev/null
+    exit "$status"
+' headless "$@" || status=$?
+exit "$status"
