@@ -2577,9 +2577,16 @@ impl VitrineWindow {
         let view = imp
             .process_view
             .borrow_mut()
-            .get_or_insert_with(|| Rc::new(crate::process::ProcessView::new()))
+            .get_or_insert_with(crate::process::ProcessView::new)
             .clone();
         view.set_targets(targets);
+        if let Some(host) = imp.script_host.borrow().clone() {
+            view.set_host(host);
+        }
+        // Dev aid: VITRINE_RECIPE=<name>[:key=value,…] chooses a recipe.
+        if let Ok(spec) = std::env::var("VITRINE_RECIPE") {
+            view.choose_for_dev(&spec);
+        }
         if crate::debug::enabled() {
             eprintln!("VDBG-PROCESS open images={}", view.len());
         }
@@ -4044,7 +4051,10 @@ impl VitrineWindow {
                 return;
             }
         };
-        let errors = host.load_dir(&Self::scripts_dir());
+        // The built-in recipes first, so a user's script can sit beside or
+        // replace one of them.
+        let mut errors = host.load_starter();
+        errors.extend(host.load_dir(&Self::scripts_dir()));
         *self.imp().script_host.borrow_mut() = Some(host);
 
         self.report_script_load_errors(errors);
@@ -4151,9 +4161,14 @@ impl VitrineWindow {
                 return;
             }
         };
-        let errors = host.load_dir(&Self::scripts_dir());
-        *imp.script_host.borrow_mut() = Some(host);
+        let mut errors = host.load_starter();
+        errors.extend(host.load_dir(&Self::scripts_dir()));
+        *imp.script_host.borrow_mut() = Some(host.clone());
         self.report_script_load_errors(errors);
+        // An open Process view takes the new recipes at once.
+        if let Some(view) = imp.process_view.borrow().as_ref() {
+            view.set_host(host);
+        }
         self.rebuild_script_sort_menu();
 
         if crate::debug::enabled() {

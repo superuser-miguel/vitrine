@@ -30,12 +30,15 @@ set -eu
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 APP=io.github.superuser_miguel.Vitrine
 SIZE=1280x800
+# One flatpak option per line, so folders and values may hold spaces.
+NL="
+"
 FLAGS=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --app) APP="$2"; shift 2 ;;
-        --share) FLAGS="$FLAGS --filesystem=$2"; shift 2 ;;
-        --env) FLAGS="$FLAGS --env=$2"; shift 2 ;;
+        --share) FLAGS="$FLAGS--filesystem=$2$NL"; shift 2 ;;
+        --env) FLAGS="$FLAGS--env=$2$NL"; shift 2 ;;
         --size) SIZE="$2"; shift 2 ;;
         --) shift; break ;;
         *) echo "unknown option $1 (see the header of $0)" >&2; exit 2 ;;
@@ -67,7 +70,8 @@ cleanup() {
 trap cleanup EXIT
 
 export XDG_RUNTIME_DIR="$WORK/run"
-export HEADLESS_APP="$APP" HEADLESS_FLAGS="$FLAGS" HEADLESS_SIZE="$SIZE"
+printf '%s' "$FLAGS" >"$WORK/flags"
+export HEADLESS_FLAGS="$WORK/flags" HEADLESS_SIZE="$SIZE"
 unset DISPLAY WAYLAND_DISPLAY
 
 # Not `exec`: the trap has to outlive the run.
@@ -88,11 +92,19 @@ dbus-run-session -- sh -c '
         sleep 0.1
     done
     status=0
-    # shellcheck disable=SC2086  # FLAGS is a list of words on purpose
+    # "$@" is the app id and its arguments; put the per-run options in front.
+    count=$#
+    while IFS= read -r flag; do set -- "$@" "$flag"; done <"$HEADLESS_FLAGS"
+    while [ "$count" -gt 0 ]; do
+        first=$1
+        shift
+        set -- "$@" "$first"
+        count=$((count - 1))
+    done
     WAYLAND_DISPLAY=vitrine-headless flatpak run --nosocket=x11 --nosocket=fallback-x11 --no-a11y-bus \
-        --env=GDK_BACKEND=wayland --env=GTK_A11Y=none $HEADLESS_FLAGS "$HEADLESS_APP" "$@" || status=$?
+        --env=GDK_BACKEND=wayland --env=GTK_A11Y=none "$@" || status=$?
     kill "$compositor" 2>/dev/null
     wait "$compositor" 2>/dev/null
     exit "$status"
-' headless "$@" || status=$?
+' headless "$APP" "$@" || status=$?
 exit "$status"

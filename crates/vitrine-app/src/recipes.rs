@@ -13,8 +13,6 @@
 //! these are guardrails that turn an author's mistake into a message naming the
 //! script, and keep a recipe from stepping around the runner's
 //! temp-file-and-rename (`-write`).
-#![allow(dead_code)] // groundwork: the Process view reads these (after G7)
-
 use std::collections::HashMap;
 
 /// The starter set (§16.4: gThumb's Enhance / Adjust Colours / Equalize, plus
