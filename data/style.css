@@ -73,3 +73,15 @@ gridview > child.activatable:selected:hover {
   padding: 3px 8px;
   border-radius: 6px;
 }
+
+/* Process view: the strip of selected images; the chosen one is ringed. */
+.strip-thumb {
+  padding: 0;
+  border-radius: 6px;
+  min-width: 0;
+  min-height: 0;
+}
+.strip-thumb:checked {
+  outline: 3px solid @accent_color;
+  outline-offset: -3px;
+}

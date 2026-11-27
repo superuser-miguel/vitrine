@@ -2558,6 +2558,9 @@ impl VitrineWindow {
         if !on_grid {
             return;
         }
+        // The grid's own thumbnails, where they are in memory, for the strip.
+        let load_px = self.icon_px().max(crate::grid_cell::MIN_LOAD_PX);
+        let cache = imp.thumb_cache.clone();
         let targets: Vec<crate::process::Target> = self
             .selected_positions()
             .into_iter()
@@ -2569,6 +2572,16 @@ impl VitrineWindow {
                     content_hash: item.content_hash(),
                     orientation: item.orientation(),
                     crop: item.crop(),
+                    thumbnail: cache
+                        .borrow_mut()
+                        .get(
+                            &(crate::thumbnails::ram_key(
+                                &item.file().uri(),
+                                item.mtime(),
+                                load_px,
+                            ) + &crate::thumbnails::edit_key(item.orientation(), item.crop())),
+                        )
+                        .cloned(),
                 })
             })
             .collect();
@@ -2587,6 +2600,12 @@ impl VitrineWindow {
         // Dev aid: VITRINE_RECIPE=<name>[:key=value,…] chooses a recipe.
         if let Ok(spec) = std::env::var("VITRINE_RECIPE") {
             view.choose_for_dev(&spec);
+        }
+        if let Some(index) = std::env::var("VITRINE_STRIP")
+            .ok()
+            .and_then(|s| s.parse().ok())
+        {
+            view.choose_target_for_dev(index);
         }
         if crate::debug::enabled() {
             eprintln!("VDBG-PROCESS open images={}", view.len());

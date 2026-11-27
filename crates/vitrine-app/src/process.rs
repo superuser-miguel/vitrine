@@ -41,6 +41,15 @@ pub const TAG: &str = "process";
 const LIST_WIDTH: i32 = 220;
 const PANEL_WIDTH: i32 = 360;
 
+/// The strip under the preview shows at most this many of the selection; the
+/// rest are counted ("+88 more"). Any of the shown ones can be previewed.
+const STRIP_MAX: usize = 24;
+/// Size of a strip thumbnail, and the resolution it is decoded at when the
+/// grid's cache doesn't already hold it.
+const STRIP_W: i32 = 72;
+const STRIP_H: i32 = 54;
+const STRIP_LOAD_PX: u32 = 256;
+
 /// Longest edge of the copy the preview works on.
 pub const PREVIEW_MAX: u32 = 1024;
 
@@ -58,6 +67,8 @@ pub struct Target {
     /// preview and the results carry.
     pub orientation: i32,
     pub crop: Option<(f64, f64, f64, f64)>,
+    /// The grid's thumbnail, if it was in memory when the view opened.
+    pub thumbnail: Option<gtk::gdk::Texture>,
 }
 
 /// What identifies a recipe across script reloads: the script that registered
@@ -88,6 +99,12 @@ pub struct ProcessView {
     busy: gtk::Spinner,
     /// Why the last preview run failed, under the picture.
     preview_error: gtk::Label,
+    /// The selected images, under the preview; hidden for a single image.
+    strip: gtk::Box,
+    strip_row: gtk::Box,
+    strip_note: gtk::Label,
+    /// Bumped when the strip is rebuilt, so late thumbnails are dropped.
+    strip_generation: Cell<u64>,
     reset: gtk::Button,
     list: gtk::ListBox,
     panel_title: gtk::Label,
@@ -274,7 +291,27 @@ impl ProcessView {
         let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         body.append(&list_scroller);
         body.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-        body.append(&stage);
+        // Under it: the selection. Click one to preview it.
+        let strip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let strip_scroller = gtk::ScrolledWindow::builder()
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hexpand(true)
+            .child(&strip)
+            .build();
+        let strip_note = gtk::Label::builder()
+            .xalign(0.0)
+            .css_classes(["dim-label", "caption"])
+            .build();
+        let strip_row = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        strip_row.set_margin_start(12);
+        strip_row.set_margin_end(12);
+        strip_row.set_margin_bottom(12);
+        strip_row.append(&strip_scroller);
+        strip_row.append(&strip_note);
+        let centre = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        centre.append(&stage);
+        centre.append(&strip_row);
+        body.append(&centre);
         body.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         body.append(&panel_scroller);
         // The three columns have a real minimum width. Inside a scroller the
@@ -312,6 +349,10 @@ impl ProcessView {
             compare,
             busy,
             preview_error,
+            strip,
+            strip_row,
+            strip_note,
+            strip_generation: Cell::new(0),
             reset,
             list,
             panel_title,
@@ -395,7 +436,93 @@ impl ProcessView {
             gettextrs::gettext("preview on a {} px copy").replace("{}", &PREVIEW_MAX.to_string())
         ));
         *self.targets.borrow_mut() = targets;
+        self.build_strip();
         self.show_target(0);
+    }
+
+    /// One small picture per selected image (the first [`STRIP_MAX`]); the
+    /// chosen one is the image in the preview.
+    fn build_strip(self: &Rc<Self>) {
+        let generation = self.strip_generation.get() + 1;
+        self.strip_generation.set(generation);
+        clear(&self.strip);
+        let targets = self.targets.borrow().clone();
+        self.strip_row.set_visible(targets.len() > 1);
+        if targets.len() < 2 {
+            return;
+        }
+        self.strip_note
+            .set_label(&strip_note(targets.len(), STRIP_MAX));
+
+        let mut first: Option<gtk::ToggleButton> = None;
+        let mut waiting = Vec::new();
+        for (index, target) in targets.iter().take(STRIP_MAX).enumerate() {
+            let picture = gtk::Picture::builder()
+                .content_fit(gtk::ContentFit::Cover)
+                .can_shrink(true)
+                .width_request(STRIP_W)
+                .height_request(STRIP_H)
+                .build();
+            let name = target
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let button = gtk::ToggleButton::builder()
+                .child(&picture)
+                .tooltip_text(&name)
+                .css_classes(["flat", "strip-thumb"])
+                .overflow(gtk::Overflow::Hidden)
+                .build();
+            button.update_property(&[gtk::accessible::Property::Label(&name)]);
+            match &first {
+                Some(group) => button.set_group(Some(group)),
+                None => {
+                    button.set_active(true);
+                    first = Some(button.clone());
+                }
+            }
+            let weak = Rc::downgrade(self);
+            button.connect_toggled(move |button| {
+                if !button.is_active() {
+                    return;
+                }
+                if let Some(view) = weak.upgrade() {
+                    view.show_target(index);
+                }
+            });
+            match &target.thumbnail {
+                Some(texture) => picture.set_paintable(Some(texture)),
+                None => waiting.push((picture.downgrade(), target.clone())),
+            }
+            self.strip.append(&button);
+        }
+
+        // Whatever the grid didn't have in memory is decoded here, one at a
+        // time behind the same gates as every other thumbnail.
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            for (picture, target) in waiting {
+                let current = weak
+                    .upgrade()
+                    .is_some_and(|view| view.strip_generation.get() == generation);
+                if !current {
+                    return;
+                }
+                let file = gio::File::for_path(&target.path);
+                let Ok(texture) =
+                    crate::decode::thumbnail(&file, STRIP_LOAD_PX, target.byte_size).await
+                else {
+                    continue;
+                };
+                let texture =
+                    crate::thumbnails::transform_cpu(texture, target.orientation, target.crop)
+                        .await;
+                if let (Some(picture), Some(texture)) = (picture.upgrade(), texture) {
+                    picture.set_paintable(Some(&texture));
+                }
+            }
+        });
     }
 
     /// Make target `index` the previewed image: decode it at preview size with
@@ -677,6 +804,18 @@ impl ProcessView {
         *self.current.borrow_mut() = None;
         self.list
             .select_row(self.list.row_at_index(position as i32).as_ref());
+    }
+
+    /// Dev aid (`VITRINE_STRIP=<n>`): preview the n-th image of the strip
+    /// (0-based), as if it had been clicked.
+    pub fn choose_target_for_dev(&self, index: usize) {
+        let mut child = self.strip.first_child();
+        for _ in 0..index {
+            child = child.and_then(|c| c.next_sibling());
+        }
+        if let Some(button) = child.and_downcast::<gtk::ToggleButton>() {
+            button.set_active(true);
+        }
     }
 
     fn current_info(&self) -> Option<FilterInfo> {
@@ -966,6 +1105,28 @@ pub fn selection_summary(count: usize) -> String {
         .replace("{}", &count.to_string())
 }
 
+/// The line under the strip: how many aren't shown, and that one set of
+/// settings covers them all.
+pub fn strip_note(count: usize, shown_max: usize) -> String {
+    let all = gettextrs::ngettext(
+        "the same settings apply to the {} image",
+        "the same settings apply to all {}",
+        count as u32,
+    )
+    .replace("{}", &count.to_string());
+    if count > shown_max {
+        let more = gettextrs::gettext("+{} more").replace("{}", &(count - shown_max).to_string());
+        format!("{more} · {all}")
+    } else {
+        // Sentence case when it stands alone.
+        let mut chars = all.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => all,
+        }
+    }
+}
+
 /// What a slider shows beside its label: as many decimals as its step has,
 /// and a sign when the range runs both ways (`+15`), so zero reads as neutral.
 pub fn number_label(value: f64, min: f64, step: f64) -> String {
@@ -1015,6 +1176,15 @@ mod tests {
     fn the_summary_counts_in_singular_and_plural() {
         assert_eq!(selection_summary(1), "1 image selected");
         assert_eq!(selection_summary(12), "12 images selected");
+    }
+
+    #[test]
+    fn the_strip_note_counts_what_is_not_shown() {
+        assert_eq!(strip_note(12, 24), "The same settings apply to all 12");
+        assert_eq!(
+            strip_note(112, 24),
+            "+88 more · the same settings apply to all 112"
+        );
     }
 
     #[test]

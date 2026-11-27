@@ -22,7 +22,7 @@ pub const THUMB_SIZE: u32 = 256;
 
 /// Load a thumbnail at least this large even for small icons, so small/medium
 /// icons reuse the warm shared `large` (256) cache instead of a cold `normal`.
-const MIN_LOAD_PX: u32 = 256;
+pub const MIN_LOAD_PX: u32 = 256;
 
 mod imp {
     use super::*;
