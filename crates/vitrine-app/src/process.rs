@@ -9,7 +9,12 @@
 //! Layout: the recipes on the left (built-in first, then the user's scripts),
 //! the image area in the middle, and on the right the chosen recipe's controls,
 //! drawn from what it declared, above the exact `magick` command they amount
-//! to. The page has its own toasts: the window's overlay belongs to the grid
+//! to. The image area shows the first selected image twice, before and after,
+//! on a copy no larger than [`PREVIEW_MAX`] px with its stored rotation and
+//! crop already in the pixels; the recipe runs on that copy in the add-on's
+//! sandbox, on a worker, one run at a time, always ending on the latest
+//! settings. Nothing the preview does touches the user's files. The page has
+//! its own toasts: the window's overlay belongs to the grid
 //! page and is covered while this one is on top.
 //!
 //! A recipe's `args` function is Lua, so it never runs on the main loop
@@ -25,6 +30,7 @@ use std::sync::Arc;
 use adw::prelude::*;
 use gtk::{gio, glib, pango};
 
+use crate::compare::VitrineCompareView;
 use crate::recipes::{self, Param, ParamKind, ParamValue};
 use crate::script::{FilterInfo, ScriptHost, STARTER_PREFIX};
 
@@ -35,12 +41,17 @@ pub const TAG: &str = "process";
 const LIST_WIDTH: i32 = 220;
 const PANEL_WIDTH: i32 = 360;
 
+/// Longest edge of the copy the preview works on.
+pub const PREVIEW_MAX: u32 = 1024;
+
 /// One image the view will work on, as it was when the view opened: later
 /// changes to the grid's selection don't reach in here.
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)] // read by the preview and Apply as they land
+#[allow(dead_code)] // the content hash is read by Apply
 pub struct Target {
     pub path: PathBuf,
+    /// The file's size, which decides the decode lane (0 = unknown).
+    pub byte_size: i64,
     /// Empty until the indexer has reached the file.
     pub content_hash: String,
     /// The stored rotate/flip (EXIF numbering, 1 = none) and crop, which the
@@ -69,7 +80,14 @@ pub struct ProcessView {
     /// Name clashes between recipes: too long for a toast, and they ask for
     /// an edit, so they stay until acknowledged.
     notices: adw::Banner,
-    placeholder: adw::StatusPage,
+    /// The image area: "loading", "preview" or "message".
+    stage: gtk::Stack,
+    message: adw::StatusPage,
+    compare: VitrineCompareView,
+    /// Spins over the preview while a run is in flight.
+    busy: gtk::Spinner,
+    /// Why the last preview run failed, under the picture.
+    preview_error: gtk::Label,
     reset: gtk::Button,
     list: gtk::ListBox,
     panel_title: gtk::Label,
@@ -90,6 +108,18 @@ pub struct ProcessView {
     /// Bumped for every question put to the worker; an answer to an older
     /// question is dropped.
     args_generation: Cell<u64>,
+    /// Where the preview's files live: the app's own cache, wiped at start.
+    preview_dir: PathBuf,
+    /// The copy the preview works on, once decoded and written.
+    proxy: RefCell<Option<PathBuf>>,
+    /// Bumped whenever another image becomes the previewed one; work for an
+    /// earlier image is dropped when it comes back.
+    proxy_generation: Cell<u64>,
+    /// One preview run at a time; a change meanwhile asks for one more.
+    running: Cell<bool>,
+    rerun: Cell<bool>,
+    /// Numbers the output files, so a late run can't overwrite a newer one's.
+    run_serial: Cell<u64>,
     /// Name notices already shown, so each appears once per change.
     shown_notices: RefCell<Vec<String>>,
     /// Set while the list is rebuilt, when selection signals are our own doing.
@@ -124,12 +154,67 @@ impl ProcessView {
             .child(&list)
             .build();
 
-        // Middle: the image area (the preview arrives with the next step).
-        let placeholder = adw::StatusPage::builder()
-            .icon_name("applications-graphics-symbolic")
-            .hexpand(true)
-            .vexpand(true)
+        // Middle: the image area.
+        let compare = VitrineCompareView::default();
+        compare.set_tooltip_text(Some(&gettextrs::gettext(
+            "Drag the divider, or use the arrow keys, to compare",
+        )));
+        compare.update_property(&[gtk::accessible::Property::Label(&gettextrs::gettext(
+            "Before and after",
+        ))]);
+        let corner = |text: String, align: gtk::Align| {
+            gtk::Label::builder()
+                .label(text)
+                .halign(align)
+                .valign(gtk::Align::End)
+                .margin_start(12)
+                .margin_end(12)
+                .margin_bottom(12)
+                .can_target(false)
+                .css_classes(["osd", "caption-heading", "preview-corner"])
+                .build()
+        };
+        let busy = gtk::Spinner::builder()
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::Start)
+            .margin_top(12)
+            .margin_end(12)
+            .can_target(false)
+            .visible(false)
             .build();
+        let picture = gtk::Overlay::new();
+        picture.set_child(Some(&compare));
+        picture.add_overlay(&corner(gettextrs::gettext("Before"), gtk::Align::Start));
+        picture.add_overlay(&corner(gettextrs::gettext("After"), gtk::Align::End));
+        picture.add_overlay(&busy);
+        let preview_error = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .max_width_chars(10)
+            .visible(false)
+            .css_classes(["error", "caption"])
+            .build();
+        let preview_page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        preview_page.set_margin_top(12);
+        preview_page.set_margin_bottom(12);
+        preview_page.set_margin_start(12);
+        preview_page.set_margin_end(12);
+        preview_page.append(&picture);
+        preview_page.append(&preview_error);
+        let loading = gtk::Spinner::builder()
+            .spinning(true)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .width_request(32)
+            .height_request(32)
+            .build();
+        let message = adw::StatusPage::builder()
+            .icon_name("image-missing-symbolic")
+            .build();
+        let stage = gtk::Stack::builder().hexpand(true).vexpand(true).build();
+        stage.add_named(&loading, Some("loading"));
+        stage.add_named(&preview_page, Some("preview"));
+        stage.add_named(&message, Some("message"));
 
         // Right: the chosen recipe.
         let panel_title = gtk::Label::builder()
@@ -189,7 +274,7 @@ impl ProcessView {
         let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         body.append(&list_scroller);
         body.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-        body.append(&placeholder);
+        body.append(&stage);
         body.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         body.append(&panel_scroller);
         // The three columns have a real minimum width. Inside a scroller the
@@ -222,7 +307,11 @@ impl ProcessView {
             title,
             toasts,
             notices,
-            placeholder,
+            stage,
+            message,
+            compare,
+            busy,
+            preview_error,
             reset,
             list,
             panel_title,
@@ -236,6 +325,12 @@ impl ProcessView {
             values: RefCell::new(HashMap::new()),
             args: RefCell::new(None),
             args_generation: Cell::new(0),
+            preview_dir: preview_dir(),
+            proxy: RefCell::new(None),
+            proxy_generation: Cell::new(0),
+            running: Cell::new(false),
+            rerun: Cell::new(false),
+            run_serial: Cell::new(0),
             shown_notices: RefCell::new(Vec::new()),
             rebuilding: Cell::new(false),
         });
@@ -292,11 +387,182 @@ impl ProcessView {
     }
 
     /// Replace what the view works on.
-    pub fn set_targets(&self, targets: Vec<Target>) {
-        let summary = selection_summary(targets.len());
-        self.title.set_subtitle(&summary);
-        self.placeholder.set_title(&summary);
+    pub fn set_targets(self: &Rc<Self>, targets: Vec<Target>) {
+        // "12 images selected · preview on a 1024 px copy"
+        self.title.set_subtitle(&format!(
+            "{} · {}",
+            selection_summary(targets.len()),
+            gettextrs::gettext("preview on a {} px copy").replace("{}", &PREVIEW_MAX.to_string())
+        ));
         *self.targets.borrow_mut() = targets;
+        self.show_target(0);
+    }
+
+    /// Make target `index` the previewed image: decode it at preview size with
+    /// its stored rotation and crop, show it, and write the copy magick reads.
+    fn show_target(self: &Rc<Self>, index: usize) {
+        let generation = self.proxy_generation.get() + 1;
+        self.proxy_generation.set(generation);
+        *self.proxy.borrow_mut() = None;
+        self.compare.set_textures(None, None);
+        self.preview_error.set_visible(false);
+        self.stage.set_visible_child_name("loading");
+        let Some(target) = self.targets.borrow().get(index).cloned() else {
+            return;
+        };
+        let path = self.preview_dir.join(format!("proxy-{generation}.png"));
+        let dir = self.preview_dir.clone();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let started = std::time::Instant::now();
+            let file = gio::File::for_path(&target.path);
+            let texture = crate::decode::full(&file, PREVIEW_MAX, target.byte_size)
+                .await
+                .ok();
+            let texture = match texture {
+                Some(t) => crate::thumbnails::downscale_cpu(t, PREVIEW_MAX).await,
+                None => None,
+            };
+            let texture = match texture {
+                Some(t) => {
+                    crate::thumbnails::transform_cpu(t, target.orientation, target.crop).await
+                }
+                None => None,
+            };
+            // The copy on disk: the same pixels the left half shows.
+            let written = match texture.clone() {
+                Some(texture) => {
+                    let path = path.clone();
+                    gio::spawn_blocking(move || {
+                        std::fs::create_dir_all(&dir)?;
+                        // Earlier images' copies are of no use any more.
+                        for old in std::fs::read_dir(&dir)?.flatten() {
+                            let _ = std::fs::remove_file(old.path());
+                        }
+                        std::fs::write(&path, texture.save_to_png_bytes())
+                    })
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                }
+                None => false,
+            };
+            let Some(view) = weak.upgrade() else { return };
+            if view.proxy_generation.get() != generation {
+                return; // another image was chosen meanwhile
+            }
+            let (Some(texture), true) = (texture, written) else {
+                view.message
+                    .set_title(&gettextrs::gettext("Couldn’t Read This Image"));
+                view.message.set_description(Some(
+                    &target
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                ));
+                view.stage.set_visible_child_name("message");
+                return;
+            };
+            if crate::debug::enabled() {
+                eprintln!(
+                    "VDBG-PROCESS proxy {}x{} ms={}",
+                    texture.width(),
+                    texture.height(),
+                    started.elapsed().as_millis()
+                );
+            }
+            view.compare.set_textures(Some(texture), None);
+            *view.proxy.borrow_mut() = Some(path);
+            view.stage.set_visible_child_name("preview");
+            view.request_preview();
+        });
+    }
+
+    /// Bring the "after" side up to date with the current arguments. One run
+    /// at a time: a request during a run is remembered and served when it
+    /// ends, from whatever the settings are by then.
+    fn request_preview(self: &Rc<Self>) {
+        let Some(proxy) = self.proxy.borrow().clone() else {
+            return; // the copy isn't ready; its arrival asks again
+        };
+        let args = self.args.borrow().clone();
+        let Some(args) = args.filter(|a| !a.is_empty()) else {
+            // Nothing to run (no change, or the recipe failed): show the image
+            // as it is. A run still in flight is for settings since left.
+            self.compare.set_after(None);
+            self.preview_error.set_visible(false);
+            self.rerun.set(false);
+            return;
+        };
+        if self.running.get() {
+            self.rerun.set(true);
+            return;
+        }
+        let Some(magick) = crate::helpers::Sandboxed::magick() else {
+            return; // the view is only reachable with the add-on
+        };
+        self.running.set(true);
+        self.busy.set_visible(true);
+        self.busy.set_spinning(true);
+        let serial = self.run_serial.get() + 1;
+        self.run_serial.set(serial);
+        let output = self.preview_dir.join(format!("after-{serial}.png"));
+        let generation = self.proxy_generation.get();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let started = std::time::Instant::now();
+            let ran_args = args.clone();
+            let proxy_used = proxy.clone();
+            let result = gio::spawn_blocking(move || {
+                vitrine_engine::batch::preview(&magick, &proxy, &args, &output)?;
+                let bytes = std::fs::read(&output).map_err(|e| e.to_string());
+                let _ = std::fs::remove_file(&output);
+                gtk::gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes?))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|_| Err("the preview stopped unexpectedly".into()));
+            let Some(view) = weak.upgrade() else { return };
+            view.running.set(false);
+            let again = view.rerun.replace(false);
+            let stale_image = view.proxy_generation.get() != generation;
+            // A run the settings have since left as "no change" is not shown.
+            let wanted = again
+                || view
+                    .args
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|now| *now == ran_args);
+            if !stale_image && wanted {
+                match result {
+                    Ok(texture) => {
+                        if crate::debug::enabled() {
+                            eprintln!(
+                                "VDBG-PROCESS preview ms={} {}",
+                                started.elapsed().as_millis(),
+                                command_line(&ran_args)
+                            );
+                        }
+                        dump_for_dev(&proxy_used, &texture, &ran_args);
+                        view.compare.set_after(Some(texture));
+                        view.preview_error.set_visible(false);
+                    }
+                    Err(reason) => {
+                        view.compare.set_after(None);
+                        view.preview_error.set_label(
+                            &gettextrs::gettext("The preview failed: {}").replace("{}", &reason),
+                        );
+                        view.preview_error.set_visible(true);
+                    }
+                }
+            }
+            if again {
+                view.request_preview();
+            } else {
+                view.busy.set_spinning(false);
+                view.busy.set_visible(false);
+            }
+        });
     }
 
     /// How many images the view holds.
@@ -635,22 +901,45 @@ impl ProcessView {
                         eprintln!("VDBG-PROCESS command={}", command_line(&args));
                     }
                     *view.args.borrow_mut() = Some(args);
+                    view.request_preview();
                 }
                 Ok(Err(e)) => {
                     // The recipe's own mistake, said where its command would be.
                     view.command.add_css_class("error");
                     view.command.set_label(&e.message);
                     *view.args.borrow_mut() = None;
+                    view.request_preview();
                 }
                 Err(_) => {
                     view.command.add_css_class("error");
                     view.command
                         .set_label(&gettextrs::gettext("The recipe stopped unexpectedly."));
                     *view.args.borrow_mut() = None;
+                    view.request_preview();
                 }
             }
         });
     }
+}
+
+/// The preview's working folder, in the app's own cache: the copy of the
+/// previewed image and, briefly, each run's result.
+fn preview_dir() -> PathBuf {
+    glib::user_cache_dir()
+        .join("vitrine")
+        .join("process-preview")
+}
+
+/// Dev aid: with `VITRINE_PREVIEW_DUMP=<dir>`, keep each shown preview's
+/// input, result and arguments there, to check the pixels against the same
+/// command run by hand.
+fn dump_for_dev(proxy: &std::path::Path, after: &gtk::gdk::Texture, args: &[String]) {
+    let Some(dir) = std::env::var_os("VITRINE_PREVIEW_DUMP").map(PathBuf::from) else {
+        return;
+    };
+    let _ = std::fs::copy(proxy, dir.join("proxy.png"));
+    let _ = after.save_to_png(dir.join("after.png"));
+    let _ = std::fs::write(dir.join("args.txt"), args.join("\n"));
 }
 
 fn clear(container: &gtk::Box) {

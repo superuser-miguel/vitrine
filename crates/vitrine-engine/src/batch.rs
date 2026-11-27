@@ -24,7 +24,7 @@ use crate::magick::edit_args;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -247,6 +247,45 @@ fn first_line(stderr: &[u8]) -> String {
         .unwrap_or(line)
         .trim();
     line.split(" `").next().unwrap_or(line).to_string()
+}
+
+/// Run a recipe once for the Process view's preview: `magick <input> <recipe…>
+/// <output>`, nothing else. `input` is the small copy the view already shows
+/// (the stored rotation and crop are in its pixels), so no geometry is added.
+/// `output` must be a `.png` in a folder the spawner may write; it is written
+/// with fast compression, which changes the file's size and never its pixels.
+///
+/// Blocks until magick ends. `Err` carries magick's own reason, as the batch
+/// runner reports it; the output is accepted only if it is on the real disk
+/// and non-empty (a sandboxed write to an unexposed path exits 0 into nowhere).
+pub fn preview(
+    spawn: &dyn Spawn,
+    input: &Path,
+    recipe: &[String],
+    output: &Path,
+) -> Result<(), String> {
+    let mut args: Vec<OsString> = vec![input.as_os_str().into()];
+    args.extend(recipe.iter().map(OsString::from));
+    args.push("-define".into());
+    args.push("png:compression-level=1".into());
+    args.push(output.as_os_str().into());
+    let _ = std::fs::remove_file(output);
+    let out = spawn
+        .command(&args, input, output.parent())
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("couldn't start magick: {e}"))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(output);
+        return Err(first_line(&out.stderr));
+    }
+    match std::fs::metadata(output) {
+        Ok(m) if m.len() > 0 => Ok(()),
+        _ => {
+            let _ = std::fs::remove_file(output);
+            Err("magick wrote no result".into())
+        }
+    }
 }
 
 fn process(
@@ -497,6 +536,53 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| is_temp_name(n))
             .collect()
+    }
+
+    /// The preview's pixels are the pixels of the same command typed by hand.
+    #[test]
+    fn preview_matches_the_command_run_directly() {
+        let Some(m) = magick() else {
+            eprintln!("SKIPPED: no magick");
+            return;
+        };
+        let dir = scratch("preview");
+        let input = dir.join("proxy.png");
+        image(&input, 64, 48, 9);
+        let recipe: Vec<String> = ["-modulate", "110,125,100", "-gamma", "1.1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let out = dir.join("out.png");
+        preview(&Direct(m.clone()), &input, &recipe, &out).unwrap();
+
+        let by_hand = dir.join("by-hand.png");
+        let ok = Command::new(&m)
+            .arg(&input)
+            .args(&recipe)
+            .arg(&by_hand)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let a = image::open(&out).unwrap().to_rgba8();
+        let b = image::open(&by_hand).unwrap().to_rgba8();
+        assert_eq!(a.dimensions(), b.dimensions());
+        assert!(a.as_raw() == b.as_raw(), "pixels differ");
+        // and the recipe did something
+        assert!(a.as_raw() != image::open(&input).unwrap().to_rgba8().as_raw());
+
+        // an empty recipe is a plain copy
+        preview(&Direct(m.clone()), &input, &[], &out).unwrap();
+        assert!(
+            image::open(&out).unwrap().to_rgba8().as_raw()
+                == image::open(&input).unwrap().to_rgba8().as_raw()
+        );
+
+        // a failure is magick's reason, and leaves nothing behind
+        let bad = vec!["-no-such-operator".to_string()];
+        let err = preview(&Direct(m), &input, &bad, &out).unwrap_err();
+        assert!(err.contains("unrecognized option"), "{err}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// PLAN's test: 100 files, every failure reported, nothing half-written.

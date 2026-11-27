@@ -9,6 +9,7 @@
 #![deny(unsafe_code)]
 
 mod colour_tools;
+mod compare;
 mod debug;
 mod decode;
 mod grid_cell;

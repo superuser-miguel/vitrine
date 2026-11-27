@@ -2565,6 +2565,7 @@ impl VitrineWindow {
             .filter_map(|item| {
                 Some(crate::process::Target {
                     path: item.file().path()?,
+                    byte_size: item.size(),
                     content_hash: item.content_hash(),
                     orientation: item.orientation(),
                     crop: item.crop(),

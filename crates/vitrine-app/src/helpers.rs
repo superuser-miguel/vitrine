@@ -71,6 +71,9 @@ impl Sandboxed {
             "flatpak-spawn".into(),
             "--sandbox".into(),
             "--no-network".into(),
+            // The app's own working directory is not in the helper's sandbox
+            // (bwrap: "Can't chdir"); every path handed over is absolute.
+            "--directory=/".into(),
         ];
         let mut ro = OsString::from("--sandbox-expose-path-ro=");
         ro.push(input);
@@ -128,6 +131,7 @@ mod tests {
                 "flatpak-spawn",
                 "--sandbox",
                 "--no-network",
+                "--directory=/",
                 "--sandbox-expose-path-ro=/p/a b.jpg",
                 "--sandbox-expose-path=/out",
                 "/app/helpers/magick/bin/magick",
