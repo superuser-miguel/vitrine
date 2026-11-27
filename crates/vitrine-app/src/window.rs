@@ -2591,7 +2591,50 @@ impl VitrineWindow {
         let view = imp
             .process_view
             .borrow_mut()
-            .get_or_insert_with(crate::process::ProcessView::new)
+            .get_or_insert_with(|| {
+                let view = crate::process::ProcessView::new();
+                view.set_hooks(crate::process::Hooks {
+                    record: Box::new(glib::clone!(
+                        #[weak(rename_to = window)]
+                        self,
+                        #[upgrade_or_default]
+                        move |outcomes, replaced, tag| {
+                            let indexer = window.imp().indexer.borrow();
+                            let Some(indexer) = indexer.as_ref() else {
+                                return Default::default();
+                            };
+                            let annotator = indexer.annotator();
+                            crate::colour_tools::record(
+                                outcomes,
+                                replaced,
+                                tag,
+                                &crate::colour_tools::Index {
+                                    indexer,
+                                    annotator: &annotator,
+                                },
+                            )
+                        }
+                    )),
+                    replaced: Box::new(glib::clone!(
+                        #[weak(rename_to = window)]
+                        self,
+                        move |summary| {
+                            // Reloading the location leaves the Process view
+                            // and rebuilds the grid's items from disk, so no
+                            // thumbnail or hash of a replaced file survives.
+                            let here = window.imp().current_location.borrow().clone();
+                            match here {
+                                Some(location) => window.navigate_to(location),
+                                None => {
+                                    window.imp().nav_view.pop_to_tag("browser");
+                                }
+                            }
+                            window.toast(summary);
+                        }
+                    )),
+                });
+                view
+            })
             .clone();
         view.set_targets(targets);
         if let Some(host) = imp.script_host.borrow().clone() {
@@ -2606,6 +2649,12 @@ impl VitrineWindow {
             .and_then(|s| s.parse().ok())
         {
             view.choose_target_for_dev(index);
+        }
+        // Dev aid: VITRINE_APPLY=dialog|folder|beside|replace, once the recipe
+        // has had time to answer.
+        if let Ok(what) = std::env::var("VITRINE_APPLY") {
+            let view = view.clone();
+            glib::timeout_add_seconds_local_once(2, move || view.apply_for_dev(&what));
         }
         if crate::debug::enabled() {
             eprintln!("VDBG-PROCESS open images={}", view.len());
@@ -5101,8 +5150,13 @@ impl VitrineWindow {
         let Some(path) = std::env::var_os("VITRINE_SHOT") else {
             return;
         };
+        // VITRINE_SHOT_DELAY=<seconds> for runs that need longer than the beat.
+        let delay = std::env::var("VITRINE_SHOT_DELAY")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3);
         glib::timeout_add_seconds_local_once(
-            3,
+            delay,
             glib::clone!(
                 #[weak(rename_to = window)]
                 self,

@@ -20,6 +20,7 @@ mod index;
 mod navigation;
 mod preferences;
 mod process;
+mod process_apply;
 mod recipes;
 mod script;
 mod settings;

@@ -29,8 +29,10 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use gtk::{gio, glib, pango};
+use vitrine_engine::batch::{self, Destination, Outcome};
 
 use crate::compare::VitrineCompareView;
+use crate::process_apply::{self, Choice, Progress};
 use crate::recipes::{self, Param, ParamKind, ParamValue};
 use crate::script::{FilterInfo, ScriptHost, STARTER_PREFIX};
 
@@ -56,7 +58,6 @@ pub const PREVIEW_MAX: u32 = 1024;
 /// One image the view will work on, as it was when the view opened: later
 /// changes to the grid's selection don't reach in here.
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)] // the content hash is read by Apply
 pub struct Target {
     pub path: PathBuf,
     /// The file's size, which decides the decode lane (0 = unknown).
@@ -69,6 +70,20 @@ pub struct Target {
     pub crop: Option<(f64, f64, f64, f64)>,
     /// The grid's thumbnail, if it was in memory when the view opened.
     pub thumbnail: Option<gtk::gdk::Texture>,
+}
+
+/// `(outcomes, replaced, tag) -> report`.
+pub type RecordFn = Box<dyn Fn(&[Outcome], bool, Option<&str>) -> crate::colour_tools::Report>;
+
+/// What the view needs from the window once a run has finished.
+pub struct Hooks {
+    /// Tell the index what the run did (rescans, moved annotations, the tag)
+    /// and get the summary back: [`crate::colour_tools::record`].
+    pub record: RecordFn,
+    /// Originals were replaced: the view's images are no longer what is on
+    /// disk. The window goes back to the grid, reloads it so nothing stale is
+    /// shown, and says `summary` there.
+    pub replaced: Box<dyn Fn(&str)>,
 }
 
 /// What identifies a recipe across script reloads: the script that registered
@@ -106,6 +121,10 @@ pub struct ProcessView {
     /// Bumped when the strip is rebuilt, so late thumbnails are dropped.
     strip_generation: Cell<u64>,
     reset: gtk::Button,
+    apply: gtk::Button,
+    /// A run is going: no second one, and the view stays as it is.
+    applying: Cell<bool>,
+    hooks: RefCell<Option<Hooks>>,
     list: gtk::ListBox,
     panel_title: gtk::Label,
     panel_description: gtk::Label,
@@ -155,6 +174,11 @@ impl ProcessView {
             ))
             .sensitive(false)
             .build();
+        let apply = gtk::Button::builder()
+            .css_classes(["suggested-action"])
+            .sensitive(false)
+            .build();
+        header.pack_end(&apply);
         header.pack_end(&reset);
 
         // Left: the recipes.
@@ -354,6 +378,9 @@ impl ProcessView {
             strip_note,
             strip_generation: Cell::new(0),
             reset,
+            apply,
+            applying: Cell::new(false),
+            hooks: RefCell::new(None),
             list,
             panel_title,
             panel_description,
@@ -419,8 +446,169 @@ impl ProcessView {
                 view.reset_current();
             }
         });
+        let weak = Rc::downgrade(&view);
+        view.apply.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.ask_and_apply();
+            }
+        });
         view.show_no_recipe();
         view
+    }
+
+    pub fn set_hooks(&self, hooks: Hooks) {
+        *self.hooks.borrow_mut() = Some(hooks);
+    }
+
+    /// Apply is offered once the recipe has answered with its arguments (an
+    /// empty answer still applies: rotations, crops or a new format), and not
+    /// during a run.
+    fn update_apply(&self) {
+        self.apply
+            .set_sensitive(self.args.borrow().is_some() && !self.applying.get());
+    }
+
+    /// The Apply dialog, then the run.
+    fn ask_and_apply(self: &Rc<Self>) {
+        let (Some(info), Some(first)) = (
+            self.current_info(),
+            self.targets.borrow().first().map(|t| t.path.clone()),
+        ) else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        process_apply::present_options(
+            &self.page,
+            &info.name,
+            self.targets.borrow().len(),
+            &first,
+            move |choice| {
+                if let Some(view) = weak.upgrade() {
+                    view.run(choice);
+                }
+            },
+        );
+    }
+
+    /// Run the current recipe at the current settings over every image the
+    /// view holds, as `choice` says, then tell the index and say what happened.
+    fn run(self: &Rc<Self>, choice: Choice) {
+        let (Some(recipe), Some(magick)) = (
+            self.args.borrow().clone(),
+            crate::helpers::Sandboxed::magick(),
+        ) else {
+            return;
+        };
+        if self.applying.replace(true) {
+            return;
+        }
+        self.update_apply();
+        let targets = self.targets.borrow().clone();
+        let replaced = matches!(choice.destination, Destination::Replace { .. });
+        let job = batch::Job {
+            items: targets
+                .iter()
+                .map(|t| batch::Item {
+                    source: t.path.clone(),
+                    content_hash: t.content_hash.clone(),
+                    orientation: t.orientation as i64,
+                    crop: t.crop,
+                })
+                .collect(),
+            recipe,
+            destination: choice.destination.clone(),
+            format: choice.format,
+            include_edits: choice.include_edits,
+            keep_metadata: choice.keep_metadata,
+            workers: 2,
+        };
+        let sources: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
+        let progress = Progress::present(&self.page, &sources);
+        let cancel = progress.cancel.clone();
+        let (sender, receiver) = async_channel::unbounded::<(usize, Outcome)>();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let started = std::time::Instant::now();
+            let worker = gio::spawn_blocking(move || {
+                batch::run(&job, &magick, &cancel, &|index, outcome| {
+                    let _ = sender.send_blocking((index, outcome.clone()));
+                })
+            });
+            // Ends when the runner has returned and dropped its sender.
+            while let Ok((index, outcome)) = receiver.recv().await {
+                progress.update(index, &outcome);
+            }
+            let outcomes = worker.await.unwrap_or_default();
+            let Some(view) = weak.upgrade() else { return };
+            view.applying.set(false);
+            view.update_apply();
+
+            let report = match view.hooks.borrow().as_ref() {
+                Some(hooks) => (hooks.record)(&outcomes, replaced, choice.tag.as_deref()),
+                None => crate::colour_tools::Report::default(),
+            };
+            let summary = report.summary();
+            if crate::debug::enabled() {
+                eprintln!(
+                    "VDBG-PROCESS applied files={} ms={} summary={summary:?}",
+                    outcomes.len(),
+                    started.elapsed().as_millis()
+                );
+            }
+            let all_done =
+                !outcomes.is_empty() && outcomes.iter().all(|o| matches!(o, Outcome::Done { .. }));
+            let folder = report.folder.clone();
+            let weak = Rc::downgrade(&view);
+            progress.finish(&summary.clone(), all_done, move || {
+                let Some(view) = weak.upgrade() else { return };
+                if replaced && report.saved > 0 {
+                    if let Some(hooks) = view.hooks.borrow().as_ref() {
+                        (hooks.replaced)(&summary);
+                    }
+                    return;
+                }
+                let toast = adw::Toast::new(&summary);
+                if let Some(folder) = folder.as_ref().and_then(|f| f.to_str()) {
+                    toast.set_button_label(Some(&gettextrs::gettext("Show")));
+                    let folder = folder.to_string();
+                    let weak = Rc::downgrade(&view);
+                    toast.connect_button_clicked(move |_| {
+                        if let Some(view) = weak.upgrade() {
+                            let _ = view
+                                .page
+                                .activate_action("win.browse-folder", Some(&folder.to_variant()));
+                        }
+                    });
+                }
+                view.toasts.add_toast(toast);
+            });
+        });
+    }
+
+    /// Dev aid (`VITRINE_APPLY=dialog|folder|beside|replace`): open the Apply
+    /// dialog, or run with that destination and the dialog's other defaults.
+    pub fn apply_for_dev(self: &Rc<Self>, what: &str) {
+        let destination = match what {
+            "dialog" => return self.ask_and_apply(),
+            "beside" => 1,
+            "replace" => 2,
+            _ => 0,
+        };
+        let (Some(info), Some(first)) = (
+            self.current_info(),
+            self.targets.borrow().first().map(|t| t.path.clone()),
+        ) else {
+            return;
+        };
+        let places = process_apply::Places::of(&info.name, &first);
+        self.run(process_apply::choice(
+            &places,
+            destination,
+            0,
+            true,
+            true,
+            "processed",
+        ));
     }
 
     pub fn page(&self) -> &adw::NavigationPage {
@@ -435,6 +623,11 @@ impl ProcessView {
             selection_summary(targets.len()),
             gettextrs::gettext("preview on a {} px copy").replace("{}", &PREVIEW_MAX.to_string())
         ));
+        // "Apply to 12…"
+        self.apply.set_label(
+            &gettextrs::ngettext("Apply to {}…", "Apply to {}…", targets.len() as u32)
+                .replace("{}", &targets.len().to_string()),
+        );
         *self.targets.borrow_mut() = targets;
         self.build_strip();
         self.show_target(0);
@@ -697,11 +890,6 @@ impl ProcessView {
         self.targets.borrow().len()
     }
 
-    #[allow(dead_code)] // first used by Apply's result
-    pub fn toast(&self, message: &str) {
-        self.toasts.add_toast(adw::Toast::new(message));
-    }
-
     /// Take the recipes of `host` (at open, and again whenever the scripts were
     /// reloaded). The chosen recipe and every setting survive if the recipe is
     /// still there; settings a recipe no longer declares fall away.
@@ -846,6 +1034,7 @@ impl ProcessView {
         clear(&self.controls);
         self.command.set_label("");
         self.reset.set_sensitive(false);
+        self.update_apply();
     }
 
     /// Put recipe `key` in the panel: its name, what it does, one control per
@@ -1040,6 +1229,7 @@ impl ProcessView {
                         eprintln!("VDBG-PROCESS command={}", command_line(&args));
                     }
                     *view.args.borrow_mut() = Some(args);
+                    view.update_apply();
                     view.request_preview();
                 }
                 Ok(Err(e)) => {
@@ -1047,6 +1237,7 @@ impl ProcessView {
                     view.command.add_css_class("error");
                     view.command.set_label(&e.message);
                     *view.args.borrow_mut() = None;
+                    view.update_apply();
                     view.request_preview();
                 }
                 Err(_) => {
@@ -1054,6 +1245,7 @@ impl ProcessView {
                     view.command
                         .set_label(&gettextrs::gettext("The recipe stopped unexpectedly."));
                     *view.args.borrow_mut() = None;
+                    view.update_apply();
                     view.request_preview();
                 }
             }

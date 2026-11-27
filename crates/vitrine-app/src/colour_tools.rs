@@ -1,6 +1,6 @@
 //! Colour tools, app side (groundwork G6): what happens in the index after a
-//! batch run of a helper ([`vitrine_engine::batch`]). No UI yet: the Process view
-//! and Apply dialog call this once they exist.
+//! batch run of a helper ([`vitrine_engine::batch`]). The Process view calls it
+//! when Apply's run ends.
 //!
 //! - every folder that received a result is rescanned (folders the user opened
 //!   go first, as for any scan);
@@ -8,7 +8,6 @@
 //!   hash through the index writer's rekey, exactly as Save does;
 //! - "Tag the results" tags every new file;
 //! - a [`Report`] gives the finished toast: "11 saved to Processed, 1 couldn't be read".
-#![allow(dead_code)] // groundwork: the Process view and Apply dialog call this (after G7)
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;

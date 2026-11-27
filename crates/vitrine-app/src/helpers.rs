@@ -53,7 +53,6 @@ pub fn detect(root: &Path) -> Helpers {
 /// output folder writable. Everything else the user owns stays out of reach,
 /// whatever a recipe or a crafted file asks for (G4 verified this from the
 /// installed app; policy.xml limits what magick itself will do).
-#[allow(dead_code)] // groundwork G6: the colour tools start it once their UI lands
 pub struct Sandboxed {
     pub binary: PathBuf,
 }
