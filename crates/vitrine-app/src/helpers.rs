@@ -5,11 +5,12 @@
 //! installed means its feature never appears — no error, no dialog.
 //!
 //! The first helper is ImageMagick (`…Vitrine.Helper.magick`, see
-//! `build-aux/helpers/magick/`), for the colour tools. Nothing uses it yet;
-//! detection lands first so the extension point ships and can be built
-//! against (groundwork G2).
+//! `build-aux/helpers/magick/`), for the colour tools. Detection shipped first
+//! (groundwork G2); [`Sandboxed`] is how the batch runner starts it (G6).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 
 /// Where the extension point mounts helpers (`directory: helpers` in the
@@ -37,6 +38,53 @@ pub fn detect(root: &Path) -> Helpers {
     }
 }
 
+/// Starts a helper in its own sandbox, one per run (PLAN §3.9, E2): through the
+/// Flatpak portal, with no network, the input exposed read-only and only the
+/// output folder writable. Everything else the user owns stays out of reach,
+/// whatever a recipe or a crafted file asks for (G4 verified this from the
+/// installed app; policy.xml limits what magick itself will do).
+#[allow(dead_code)] // groundwork G6: the colour tools start it once their UI lands
+pub struct Sandboxed {
+    pub binary: PathBuf,
+}
+
+#[allow(dead_code)]
+impl Sandboxed {
+    /// The ImageMagick helper, if installed.
+    pub fn magick() -> Option<Self> {
+        get().magick.clone().map(|binary| Sandboxed { binary })
+    }
+
+    /// The full argv, program first (tested; [`Spawn::command`] builds it).
+    pub fn argv(&self, args: &[OsString], input: &Path, outdir: Option<&Path>) -> Vec<OsString> {
+        let mut v: Vec<OsString> = vec![
+            "flatpak-spawn".into(),
+            "--sandbox".into(),
+            "--no-network".into(),
+        ];
+        let mut ro = OsString::from("--sandbox-expose-path-ro=");
+        ro.push(input);
+        v.push(ro);
+        if let Some(out) = outdir {
+            let mut rw = OsString::from("--sandbox-expose-path=");
+            rw.push(out);
+            v.push(rw);
+        }
+        v.push(self.binary.clone().into());
+        v.extend(args.iter().cloned());
+        v
+    }
+}
+
+impl vitrine_engine::batch::Spawn for Sandboxed {
+    fn command(&self, args: &[OsString], input: &Path, outdir: Option<&Path>) -> Command {
+        let argv = self.argv(args, input, outdir);
+        let mut c = Command::new(&argv[0]);
+        c.args(&argv[1..]);
+        c
+    }
+}
+
 /// `path` if it is a regular file someone may execute.
 fn executable(path: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
@@ -48,6 +96,42 @@ fn executable(path: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn sandboxed_exposes_only_the_input_and_the_output_folder() {
+        let s = Sandboxed {
+            binary: PathBuf::from("/app/helpers/magick/bin/magick"),
+        };
+        let a: Vec<OsString> = vec![
+            "/p/a b.jpg".into(),
+            "-auto-orient".into(),
+            "/out/x.jpg".into(),
+        ];
+        let v: Vec<String> = s
+            .argv(&a, Path::new("/p/a b.jpg"), Some(Path::new("/out")))
+            .iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            v,
+            [
+                "flatpak-spawn",
+                "--sandbox",
+                "--no-network",
+                "--sandbox-expose-path-ro=/p/a b.jpg",
+                "--sandbox-expose-path=/out",
+                "/app/helpers/magick/bin/magick",
+                "/p/a b.jpg",
+                "-auto-orient",
+                "/out/x.jpg"
+            ]
+        );
+        // measuring: nothing writable
+        let v = s.argv(&a[..1], Path::new("/p/a b.jpg"), None);
+        assert!(!v
+            .iter()
+            .any(|o| o.to_string_lossy().starts_with("--sandbox-expose-path=")));
+    }
 
     #[test]
     fn magick_is_found_only_when_installed_and_executable() {

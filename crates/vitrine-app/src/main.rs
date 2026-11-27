@@ -8,6 +8,7 @@
 // House rule: no `unsafe` beyond the one named exception, `pin_mmap_threshold`.
 #![deny(unsafe_code)]
 
+mod colour_tools;
 mod debug;
 mod decode;
 mod grid_cell;

@@ -57,7 +57,12 @@ pub fn edit_args(
         let (x, y, cw, ch) = crop_pixels(w, h, rect)?;
         // +repage first: -transverse (7) leaves a page offset behind and -crop measures
         // from it (a 12x22 crop came out 1x1 before this)
-        args.extend(["+repage".to_string(), "-crop".to_string(), format!("{cw}x{ch}+{x}+{y}"), "+repage".to_string()]);
+        args.extend([
+            "+repage".to_string(),
+            "-crop".to_string(),
+            format!("{cw}x{ch}+{x}+{y}"),
+            "+repage".to_string(),
+        ]);
     }
     Some(args)
 }
@@ -72,11 +77,22 @@ mod tests {
     #[test]
     fn args_shape() {
         assert_eq!(edit_args(10, 20, 1, None).unwrap(), ["-auto-orient"]);
-        assert_eq!(edit_args(10, 20, 6, None).unwrap(), ["-auto-orient", "-rotate", "90"]);
+        assert_eq!(
+            edit_args(10, 20, 6, None).unwrap(),
+            ["-auto-orient", "-rotate", "90"]
+        );
         // crop measured after the quarter turn: 20 wide, 10 tall
         assert_eq!(
             edit_args(10, 20, 6, Some((0.5, 0.0, 0.5, 1.0))).unwrap(),
-            ["-auto-orient", "-rotate", "90", "+repage", "-crop", "10x10+10+0", "+repage"]
+            [
+                "-auto-orient",
+                "-rotate",
+                "90",
+                "+repage",
+                "-crop",
+                "10x10+10+0",
+                "+repage"
+            ]
         );
         assert!(edit_args(10, 20, 1, Some((0.5, 0.5, 0.0, 0.5))).is_none());
     }
@@ -88,7 +104,11 @@ mod tests {
         if let Some(p) = std::env::var_os("VITRINE_MAGICK") {
             return Some(PathBuf::from(p));
         }
-        let ok = Command::new("magick").arg("-version").output().map(|o| o.status.success()).unwrap_or(false);
+        let ok = Command::new("magick")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
         ok.then(|| PathBuf::from("magick"))
     }
 
@@ -106,13 +126,20 @@ mod tests {
                 x ^= x << 13;
                 x ^= x >> 17;
                 x ^= x << 5;
-                if i % 4 == 3 { 255 } else { (x >> 24) as u8 }
+                if i % 4 == 3 {
+                    255
+                } else {
+                    (x >> 24) as u8
+                }
             })
             .collect()
     }
 
     fn write_png(path: &Path, rgba: &[u8], w: u32, h: u32) {
-        image::RgbaImage::from_raw(w, h, rgba.to_vec()).unwrap().save(path).unwrap();
+        image::RgbaImage::from_raw(w, h, rgba.to_vec())
+            .unwrap()
+            .save(path)
+            .unwrap();
     }
 
     fn read_png(path: &Path) -> (Vec<u8>, u32, u32) {
@@ -122,8 +149,15 @@ mod tests {
     }
 
     /// Save's geometry: orientation then crop, on display-space pixels.
-    fn save_path(rgba: &[u8], w: u32, h: u32, orientation: i64, crop: Option<(f64, f64, f64, f64)>) -> (Vec<u8>, u32, u32) {
-        let (px, w, h) = orient_rgba(rgba, w, h, w * 4, orientation).unwrap_or((rgba.to_vec(), w, h));
+    fn save_path(
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+        orientation: i64,
+        crop: Option<(f64, f64, f64, f64)>,
+    ) -> (Vec<u8>, u32, u32) {
+        let (px, w, h) =
+            orient_rgba(rgba, w, h, w * 4, orientation).unwrap_or((rgba.to_vec(), w, h));
         match crop {
             Some(r) => crop_rgba(&px, w, h, w * 4, r).unwrap(),
             None => (px, w, h),
@@ -131,7 +165,12 @@ mod tests {
     }
 
     fn run_magick(m: &Path, input: &Path, args: &[String], out: &Path) {
-        let st = Command::new(m).arg(input).args(args).arg(out).status().unwrap();
+        let st = Command::new(m)
+            .arg(input)
+            .args(args)
+            .arg(out)
+            .status()
+            .unwrap();
         assert!(st.success(), "magick failed: {args:?}");
     }
 
@@ -161,7 +200,11 @@ mod tests {
                     let out = dir.join(format!("out_{w}_{o}_{ci}.png"));
                     run_magick(&m, &input, &edit_args(w, h, o, *crop).unwrap(), &out);
                     let got = read_png(&out);
-                    assert_eq!((got.1, got.2), (want.1, want.2), "size: {w}x{h} o{o} crop{ci}");
+                    assert_eq!(
+                        (got.1, got.2),
+                        (want.1, want.2),
+                        "size: {w}x{h} o{o} crop{ci}"
+                    );
                     assert!(got.0 == want.0, "pixels differ: {w}x{h} o{o} crop{ci}");
                 }
             }
@@ -183,10 +226,25 @@ mod tests {
         let stored = fixture(w, h);
         let base = dir.join("stored.png");
         write_png(&base, &stored, w, h);
-        let names = ["", "TopLeft", "TopRight", "BottomRight", "BottomLeft", "LeftTop", "RightTop", "RightBottom", "LeftBottom"];
+        let names = [
+            "",
+            "TopLeft",
+            "TopRight",
+            "BottomRight",
+            "BottomLeft",
+            "LeftTop",
+            "RightTop",
+            "RightBottom",
+            "LeftBottom",
+        ];
         for tag in 2..=8i64 {
             let tagged = dir.join(format!("tag{tag}.tif"));
-            let st = Command::new(&m).arg(&base).args(["-orient", names[tag as usize]]).arg(&tagged).status().unwrap();
+            let st = Command::new(&m)
+                .arg(&base)
+                .args(["-orient", names[tag as usize]])
+                .arg(&tagged)
+                .status()
+                .unwrap();
             assert!(st.success());
             // what the viewer shows: the stored pixels turned by the file's tag
             let (shown, sw, sh) = orient_rgba(&stored, w, h, w * 4, tag).unwrap();
@@ -196,7 +254,11 @@ mod tests {
                     let out = dir.join(format!("t{tag}_o{o}.png"));
                     run_magick(&m, &tagged, &edit_args(sw, sh, o, crop).unwrap(), &out);
                     let got = read_png(&out);
-                    assert_eq!((got.1, got.2), (want.1, want.2), "size: tag{tag} o{o} {crop:?}");
+                    assert_eq!(
+                        (got.1, got.2),
+                        (want.1, want.2),
+                        "size: tag{tag} o{o} {crop:?}"
+                    );
                     assert!(got.0 == want.0, "pixels differ: tag{tag} o{o} {crop:?}");
                 }
             }

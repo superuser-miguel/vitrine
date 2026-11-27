@@ -1,0 +1,839 @@
+//! The batch runner for helper tools (colour-tools groundwork G6), with no UI.
+//!
+//! A [`Job`] is a list of files, the `magick` arguments of a recipe, where the
+//! results go and in what format. [`run`] works through it a few files at a time
+//! off the caller's thread and returns one [`Outcome`] per file, in input order:
+//!
+//! - **Nothing is ever half-written.** `magick` writes to a hidden temp name in
+//!   the destination folder; only a finished, non-empty file is renamed into place.
+//! - **Cancel** stops *starting* files: the ones running finish, the rest report
+//!   [`Outcome::Cancelled`], and no temp file is left behind.
+//! - **Replace** copies each original into a backup folder before anything else
+//!   touches it, then renames the result over the original.
+//! - Every outcome carries the old and new content hash, so the app's index
+//!   writer can rescan and, on Replace, carry tags and ratings over with
+//!   [`Db::rekey_annotations_from`](crate::Db::rekey_annotations_from), exactly as
+//!   Save does. The runner never touches the database itself (one writer, PLAN §2).
+//!
+//! How `magick` is started is the caller's business ([`Spawn`]): the tests run the
+//! host binary, the app wraps it in `flatpak-spawn --sandbox` with only the input
+//! and the destination exposed.
+
+use crate::hash::blake3_file;
+use crate::magick::edit_args;
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// Where results are written.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Destination {
+    /// All results in one folder, under their original names (recommended).
+    Folder(PathBuf),
+    /// Next to each original: `beach.jpg` → `beach<suffix>.jpg`.
+    Beside { suffix: String },
+    /// Over each original. A byte copy of every original goes to `backup_dir` first.
+    Replace { backup_dir: PathBuf },
+}
+
+/// Output format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Keep,
+    Jpeg,
+    Png,
+    Webp,
+}
+
+impl Format {
+    fn ext(self, source_ext: &str) -> &str {
+        match self {
+            Format::Keep => source_ext,
+            Format::Jpeg => "jpg",
+            Format::Png => "png",
+            Format::Webp => "webp",
+        }
+    }
+}
+
+/// One file to process, with the edit instructions Vitrine stores for it.
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub source: PathBuf,
+    /// The source's content hash (empty if unknown); handed back in the outcome.
+    pub content_hash: String,
+    /// User orientation 1–8 (1 = none).
+    pub orientation: i64,
+    pub crop: Option<(f64, f64, f64, f64)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub items: Vec<Item>,
+    /// The recipe's own arguments, applied after rotations and crops.
+    pub recipe: Vec<String>,
+    pub destination: Destination,
+    pub format: Format,
+    /// Apply the stored rotations and crops first (PLAN: on by default).
+    pub include_edits: bool,
+    /// Keep camera details (EXIF etc.); off = `-strip`.
+    pub keep_metadata: bool,
+    /// Files processed at once (the wireframe: two).
+    pub workers: usize,
+}
+
+/// What happened to one file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    Done {
+        source: PathBuf,
+        output: PathBuf,
+        old_hash: String,
+        /// `None` if the result is on disk but couldn't be read back just now.
+        new_hash: Option<String>,
+        /// Replace only: where the original's bytes were kept.
+        backup: Option<PathBuf>,
+    },
+    /// The source isn't an image magick could read (or is missing).
+    CouldntRead { source: PathBuf, reason: String },
+    /// Read fine, but the result couldn't be written or kept.
+    CouldntWrite { source: PathBuf, reason: String },
+    /// Not started: the job was cancelled first.
+    Cancelled { source: PathBuf },
+}
+
+impl Outcome {
+    pub fn source(&self) -> &Path {
+        match self {
+            Outcome::Done { source, .. }
+            | Outcome::CouldntRead { source, .. }
+            | Outcome::CouldntWrite { source, .. }
+            | Outcome::Cancelled { source } => source,
+        }
+    }
+}
+
+/// How to start `magick`. `args` is everything after the program name.
+pub trait Spawn: Sync {
+    /// `input` is read, `outdir` (if any) written; a sandboxing spawner exposes just
+    /// those: read-only for the input, read-write only for the output folder.
+    fn command(&self, args: &[OsString], input: &Path, outdir: Option<&Path>) -> Command;
+}
+
+/// Run a `magick` binary directly (tests, or a host without Flatpak).
+pub struct Direct(pub PathBuf);
+
+impl Spawn for Direct {
+    fn command(&self, args: &[OsString], _input: &Path, _outdir: Option<&Path>) -> Command {
+        let mut c = Command::new(&self.0);
+        c.args(args);
+        c
+    }
+}
+
+const TEMP_PREFIX: &str = ".vitrine-partial-";
+
+/// Is `name` one of the runner's temp files (for cleanup and for scans to skip)?
+pub fn is_temp_name(name: &str) -> bool {
+    name.starts_with(TEMP_PREFIX)
+}
+
+fn split_name(path: &Path) -> (String, String) {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = path
+        .extension()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    (stem, ext)
+}
+
+/// Reserve a free name `stem.ext`, `stem-2.ext`, … in `dir`, against the disk and
+/// against names already handed out in this job (two `IMG_1.jpg` from different
+/// folders into one destination).
+fn free_name(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    taken: &Mutex<HashSet<PathBuf>>,
+    allow: Option<&Path>,
+) -> PathBuf {
+    let mut taken = taken.lock().unwrap();
+    for n in 1.. {
+        let name = if n == 1 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}-{n}.{ext}")
+        };
+        let p = dir.join(name);
+        let mine = allow == Some(p.as_path());
+        if !taken.contains(&p) && (mine || !p.exists()) {
+            taken.insert(p.clone());
+            return p;
+        }
+    }
+    unreachable!()
+}
+
+/// The display size glycin would show: magick's size, sides swapped for EXIF 5–8.
+fn display_size(spawn: &dyn Spawn, source: &Path) -> Result<(u32, u32), String> {
+    let args: Vec<OsString> = vec![
+        "identify".into(),
+        "-format".into(),
+        "%w %h %[orientation]\\n".into(),
+        source.as_os_str().into(),
+    ];
+    let out = spawn
+        .command(&args, source, None) // measuring only: nothing writable
+        .output()
+        .map_err(|e| format!("couldn't start magick: {e}"))?;
+    if !out.status.success() {
+        return Err(first_line(&out.stderr));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut it = text.lines().next().unwrap_or("").split_whitespace();
+    let (w, h): (u32, u32) = match (
+        it.next().and_then(|v| v.parse().ok()),
+        it.next().and_then(|v| v.parse().ok()),
+    ) {
+        (Some(w), Some(h)) => (w, h),
+        _ => return Err("no size reported".into()),
+    };
+    let turned = matches!(
+        it.next(),
+        Some("LeftTop" | "RightTop" | "RightBottom" | "LeftBottom")
+    );
+    Ok(if turned { (h, w) } else { (w, h) })
+}
+
+fn first_line(stderr: &[u8]) -> String {
+    let s = String::from_utf8_lossy(stderr);
+    // magick's own lines read "magick: <reason> `file' @ error/…" (or "identify: …").
+    // Prefer those: run through Flatpak, stderr can start with Flatpak's notices
+    // ("F: Not sharing …"), which once got reported as the reason.
+    let lines: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let line = lines
+        .iter()
+        .find(|l| l.starts_with("magick:") || l.starts_with("identify:"))
+        .or_else(|| {
+            lines
+                .iter()
+                .find(|l| !(l.starts_with("F: ") || l.starts_with("W: ")))
+        })
+        .copied()
+        .unwrap_or("magick failed");
+    let line = line
+        .strip_prefix("magick:")
+        .or_else(|| line.strip_prefix("identify:"))
+        .unwrap_or(line)
+        .trim();
+    line.split(" `").next().unwrap_or(line).to_string()
+}
+
+fn process(
+    job: &Job,
+    item: &Item,
+    spawn: &dyn Spawn,
+    taken: &Mutex<HashSet<PathBuf>>,
+    seq: usize,
+) -> Outcome {
+    let src = &item.source;
+    let read_err = |reason: String| Outcome::CouldntRead {
+        source: src.clone(),
+        reason,
+    };
+    let write_err = |reason: String| Outcome::CouldntWrite {
+        source: src.clone(),
+        reason,
+    };
+    if !src.is_file() {
+        return read_err("not found".into());
+    }
+    let (stem, src_ext) = split_name(src);
+    let ext = job.format.ext(&src_ext).to_ascii_lowercase();
+    let src_dir = src.parent().unwrap_or(Path::new(".")).to_path_buf();
+
+    // geometry first: a file magick can't even measure is a read failure
+    let mut args: Vec<OsString> = vec![src.as_os_str().into()];
+    let geometry = if job.include_edits && (item.orientation != 1 || item.crop.is_some()) {
+        let (w, h) = match display_size(spawn, src) {
+            Ok(d) => d,
+            Err(e) => return read_err(e),
+        };
+        match edit_args(w, h, item.orientation, item.crop) {
+            Some(a) => a,
+            None => return read_err("the stored crop is empty".into()),
+        }
+    } else {
+        vec!["-auto-orient".to_string()]
+    };
+    args.extend(geometry.into_iter().map(OsString::from));
+    args.extend(job.recipe.iter().map(OsString::from));
+    if !job.keep_metadata {
+        args.push("-strip".into());
+    }
+
+    // where it goes
+    let (out_dir, final_path, backup) = match &job.destination {
+        Destination::Folder(dir) => {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                return write_err(format!("couldn't create {}: {e}", dir.display()));
+            }
+            (dir.clone(), free_name(dir, &stem, &ext, taken, None), None)
+        }
+        Destination::Beside { suffix } => (
+            src_dir.clone(),
+            free_name(&src_dir, &format!("{stem}{suffix}"), &ext, taken, None),
+            None,
+        ),
+        Destination::Replace { backup_dir } => {
+            if let Err(e) = std::fs::create_dir_all(backup_dir) {
+                return write_err(format!("couldn't create {}: {e}", backup_dir.display()));
+            }
+            let b = free_name(backup_dir, &stem, &src_ext, taken, None);
+            if let Err(e) = std::fs::copy(src, &b) {
+                std::fs::remove_file(&b).ok();
+                return write_err(format!("couldn't back up the original: {e}"));
+            }
+            // same name when the format stays; else the new extension beside it
+            let target = src_dir.join(format!("{stem}.{ext}"));
+            let target = if target == *src {
+                target
+            } else {
+                free_name(&src_dir, &stem, &ext, taken, None)
+            };
+            (src_dir.clone(), target, Some(b))
+        }
+    };
+    let temp = out_dir.join(format!(
+        "{TEMP_PREFIX}{}-{seq}-{stem}.{ext}",
+        std::process::id()
+    ));
+    args.push(temp.as_os_str().into());
+
+    let result = spawn.command(&args, src, Some(&out_dir)).output();
+    let cleanup = |reason: String, read: bool| {
+        std::fs::remove_file(&temp).ok();
+        if read {
+            read_err(reason)
+        } else {
+            write_err(reason)
+        }
+    };
+    match result {
+        Err(e) => return cleanup(format!("couldn't start magick: {e}"), false),
+        Ok(out) if !out.status.success() => {
+            let reason = first_line(&out.stderr);
+            let l = reason.to_ascii_lowercase();
+            let is_read = [
+                "decode",
+                "header",
+                "insufficient",
+                "corrupt",
+                "premature",
+                "unable to open image",
+                "not a jpeg",
+                "improper",
+                "no images defined",
+                "policy",
+            ]
+            .iter()
+            .any(|k| l.contains(k));
+            return cleanup(reason, is_read);
+        }
+        Ok(_) => {}
+    }
+    match std::fs::metadata(&temp) {
+        Ok(m) if m.len() > 0 => {}
+        _ => return cleanup("magick wrote nothing".into(), false),
+    }
+    if let Err(e) = std::fs::rename(&temp, &final_path) {
+        return cleanup(format!("couldn't move the result into place: {e}"), false);
+    }
+    // Replace with a new format: the result sits beside the original; the original
+    // goes only now (its bytes are in the backup)
+    if let Destination::Replace { .. } = job.destination {
+        if final_path != *src {
+            if let Err(e) = std::fs::remove_file(src) {
+                return Outcome::CouldntWrite {
+                    source: src.clone(),
+                    reason: format!(
+                        "result saved as {}, but the original couldn't be removed: {e}",
+                        final_path.display()
+                    ),
+                };
+            }
+        }
+    }
+    Outcome::Done {
+        source: src.clone(),
+        new_hash: blake3_file(&final_path).ok(),
+        output: final_path,
+        old_hash: item.content_hash.clone(),
+        backup,
+    }
+}
+
+/// Run `job`. `cancel` may be set from any thread; `progress(index, &outcome)` is
+/// called as each file finishes (from a worker thread). Returns every outcome in
+/// input order.
+pub fn run(
+    job: &Job,
+    spawn: &dyn Spawn,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(usize, &Outcome) + Sync),
+) -> Vec<Outcome> {
+    let n = job.items.len();
+    let next = AtomicUsize::new(0);
+    let taken = Mutex::new(HashSet::new());
+    let slots: Vec<Mutex<Option<Outcome>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..job.workers.clamp(1, 8).min(n.max(1)) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= n {
+                    break;
+                }
+                let item = &job.items[i];
+                let outcome = if cancel.load(Ordering::SeqCst) {
+                    Outcome::Cancelled {
+                        source: item.source.clone(),
+                    }
+                } else {
+                    process(job, item, spawn, &taken, i)
+                };
+                progress(i, &outcome);
+                *slots[i].lock().unwrap() = Some(outcome);
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().expect("every item ran"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn magick() -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("VITRINE_MAGICK") {
+            return Some(PathBuf::from(p));
+        }
+        Command::new("magick")
+            .arg("-version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|_| PathBuf::from("magick"))
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vitrine-g6-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn image(path: &Path, w: u32, h: u32, seed: u8) {
+        let mut im = image::RgbImage::new(w, h);
+        for (x, y, p) in im.enumerate_pixels_mut() {
+            *p = image::Rgb([(x * 7) as u8 ^ seed, (y * 5) as u8, seed.wrapping_mul(3)]);
+        }
+        im.save(path).unwrap();
+    }
+
+    fn item(p: &Path) -> Item {
+        Item {
+            source: p.to_path_buf(),
+            content_hash: blake3_file(p).unwrap_or_default(),
+            orientation: 1,
+            crop: None,
+        }
+    }
+
+    fn job(items: Vec<Item>, dest: Destination) -> Job {
+        Job {
+            items,
+            recipe: vec!["-modulate".into(), "110,120".into()],
+            destination: dest,
+            format: Format::Keep,
+            include_edits: true,
+            keep_metadata: true,
+            workers: 2,
+        }
+    }
+
+    fn temps_left(dir: &Path) -> Vec<String> {
+        walkdir::WalkDir::new(dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| is_temp_name(n))
+            .collect()
+    }
+
+    /// PLAN's test: 100 files, every failure reported, nothing half-written.
+    #[test]
+    fn hundred_files_every_failure_reported() {
+        let Some(m) = magick() else {
+            eprintln!("SKIPPED: no magick");
+            return;
+        };
+        let dir = scratch("100");
+        let src = dir.join("in");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut items = vec![];
+        let mut bad = HashSet::new();
+        for i in 0..100u32 {
+            let p = match i % 10 {
+                0 => src.join(format!("p{i:03}.png")),
+                _ => src.join(format!("j{i:03}.jpg")),
+            };
+            image(&p, 40 + i % 7, 30 + i % 5, i as u8);
+            match i {
+                13 | 47 | 81 => {
+                    // truncated JPEG: the header survives, the data doesn't
+                    let b = std::fs::read(&p).unwrap();
+                    std::fs::write(&p, &b[..b.len() / 8]).unwrap();
+                    bad.insert(p.clone());
+                }
+                22 | 66 => {
+                    std::fs::write(&p, b"this is not an image\n").unwrap();
+                    bad.insert(p.clone());
+                }
+                90 => {
+                    std::fs::write(&p, b"").unwrap();
+                    bad.insert(p.clone());
+                }
+                _ => {}
+            }
+            items.push(item(&p));
+        }
+        // and one that vanished between choosing and applying
+        let gone = src.join("gone.jpg");
+        items.push(Item {
+            source: gone.clone(),
+            content_hash: String::new(),
+            orientation: 1,
+            crop: None,
+        });
+        bad.insert(gone);
+
+        let out = dir.join("Processed");
+        let count = AtomicUsize::new(0);
+        let res = run(
+            &job(items, Destination::Folder(out.clone())),
+            &Direct(m),
+            &AtomicBool::new(false),
+            &|_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(res.len(), 101);
+        assert_eq!(count.load(Ordering::SeqCst), 101, "progress for every file");
+        let mut done = 0;
+        for o in &res {
+            match o {
+                Outcome::Done {
+                    source,
+                    output,
+                    new_hash,
+                    ..
+                } => {
+                    assert!(
+                        !bad.contains(source),
+                        "a bad file came out Done: {source:?}"
+                    );
+                    assert_eq!(
+                        output.file_name(),
+                        source.file_name(),
+                        "name kept in a new folder"
+                    );
+                    assert!(new_hash.is_some());
+                    image::open(output).expect("result decodes");
+                    done += 1;
+                }
+                Outcome::CouldntRead { source, reason } => {
+                    eprintln!(
+                        "reported: {} - couldn't read: {reason}",
+                        source.file_name().unwrap().to_string_lossy()
+                    );
+                    assert!(
+                        bad.contains(source),
+                        "a good file failed: {source:?}: {reason}"
+                    );
+                    assert!(!reason.is_empty());
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(done, 94);
+        assert_eq!(
+            std::fs::read_dir(&out).unwrap().count(),
+            94,
+            "only finished results in the folder"
+        );
+        assert!(
+            temps_left(&dir).is_empty(),
+            "temp files left: {:?}",
+            temps_left(&dir)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failure_reason_skips_flatpak_notices() {
+        let e = b"F: Not sharing \"/usr/share/themes\" with sandbox\nmagick: Premature end of JPEG file `/x/a.jpg' @ warning/jpeg.c/1\n";
+        assert_eq!(first_line(e), "Premature end of JPEG file");
+        assert_eq!(
+            first_line(b"identify: improper image header `/x/b.png' @ error\n"),
+            "improper image header"
+        );
+        assert_eq!(first_line(b""), "magick failed");
+    }
+
+    #[test]
+    fn beside_names_never_overwrite() {
+        let Some(m) = magick() else {
+            eprintln!("SKIPPED: no magick");
+            return;
+        };
+        let dir = scratch("beside");
+        let a = dir.join("beach.jpg");
+        image(&a, 20, 10, 1);
+        std::fs::write(dir.join("beach-adjusted.jpg"), b"someone else's file").unwrap();
+        let mut j = job(
+            vec![item(&a)],
+            Destination::Beside {
+                suffix: "-adjusted".into(),
+            },
+        );
+        j.format = Format::Webp;
+        let res = run(&j, &Direct(m.clone()), &AtomicBool::new(false), &|_, _| {});
+        // webp: a different extension, so the existing .jpg is no clash
+        let Outcome::Done { output, .. } = &res[0] else {
+            panic!("{res:?}")
+        };
+        assert_eq!(output.file_name().unwrap(), "beach-adjusted.webp");
+        let res = run(
+            &job(
+                vec![item(&a)],
+                Destination::Beside {
+                    suffix: "-adjusted".into(),
+                },
+            ),
+            &Direct(m),
+            &AtomicBool::new(false),
+            &|_, _| {},
+        );
+        let Outcome::Done { output, .. } = &res[0] else {
+            panic!("{res:?}")
+        };
+        assert_eq!(output.file_name().unwrap(), "beach-adjusted-2.jpg");
+        assert_eq!(
+            std::fs::read(dir.join("beach-adjusted.jpg")).unwrap(),
+            b"someone else's file"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn same_names_from_two_folders_into_one() {
+        let Some(m) = magick() else {
+            eprintln!("SKIPPED: no magick");
+            return;
+        };
+        let dir = scratch("dupes");
+        for d in ["a", "b"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            image(&dir.join(d).join("IMG_1.png"), 9, 9, d.as_bytes()[0]);
+        }
+        let items = vec![
+            item(&dir.join("a/IMG_1.png")),
+            item(&dir.join("b/IMG_1.png")),
+        ];
+        let res = run(
+            &job(items, Destination::Folder(dir.join("out"))),
+            &Direct(m),
+            &AtomicBool::new(false),
+            &|_, _| {},
+        );
+        let mut names: Vec<_> = res
+            .iter()
+            .map(|o| match o {
+                Outcome::Done { output, .. } => {
+                    output.file_name().unwrap().to_string_lossy().into_owned()
+                }
+                o => panic!("{o:?}"),
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["IMG_1-2.png", "IMG_1.png"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Replace keeps the original's bytes, then the annotations follow the new hash.
+    #[test]
+    fn replace_backs_up_then_tags_follow() {
+        let Some(m) = magick() else {
+            eprintln!("SKIPPED: no magick");
+            return;
+        };
+        let dir = scratch("replace");
+        let a = dir.join("pier.png");
+        image(&a, 30, 20, 9);
+        let before = std::fs::read(&a).unwrap();
+        let it = item(&a);
+        let res = run(
+            &job(
+                vec![it.clone()],
+                Destination::Replace {
+                    backup_dir: dir.join("Originals"),
+                },
+            ),
+            &Direct(m),
+            &AtomicBool::new(false),
+            &|_, _| {},
+        );
+        let Outcome::Done {
+            output,
+            old_hash,
+            new_hash,
+            backup,
+            ..
+        } = &res[0]
+        else {
+            panic!("{res:?}")
+        };
+        assert_eq!(output, &a, "same name, same place");
+        assert_eq!(
+            std::fs::read(backup.as_ref().unwrap()).unwrap(),
+            before,
+            "backup is the original, byte for byte"
+        );
+        let new_hash = new_hash.clone().unwrap();
+        assert_ne!(&new_hash, old_hash);
+
+        // the contract with the index writer: Save's rekey moves the tags
+        let db = crate::Db::open_in_memory().unwrap();
+        db.set_rating(old_hash, 4).unwrap();
+        db.apply_tag("beach", std::slice::from_ref(old_hash))
+            .unwrap();
+        db.rekey_annotations_from(&a.to_string_lossy(), old_hash, &new_hash)
+            .unwrap();
+        assert_eq!(db.rating(&new_hash).unwrap(), Some(4));
+        assert_eq!(db.rating(old_hash).unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn replace_with_a_new_format() {
+        let Some(m) = magick() else {
+            eprintln!("SKIPPED: no magick");
+            return;
+        };
+        let dir = scratch("replace-fmt");
+        let a = dir.join("dunes.png");
+        image(&a, 12, 12, 3);
+        let mut j = job(
+            vec![item(&a)],
+            Destination::Replace {
+                backup_dir: dir.join("Originals"),
+            },
+        );
+        j.format = Format::Jpeg;
+        let res = run(&j, &Direct(m), &AtomicBool::new(false), &|_, _| {});
+        let Outcome::Done { output, backup, .. } = &res[0] else {
+            panic!("{res:?}")
+        };
+        assert_eq!(output.file_name().unwrap(), "dunes.jpg");
+        assert!(!a.exists(), "the original goes once the result is in place");
+        assert!(backup.as_ref().unwrap().exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Cancel: what's running finishes, the rest is Cancelled, nothing half-written.
+    #[test]
+    fn cancel_stops_starting_files() {
+        let Some(m) = magick() else {
+            eprintln!("SKIPPED: no magick");
+            return;
+        };
+        let dir = scratch("cancel");
+        let items: Vec<_> = (0..20)
+            .map(|i| {
+                let p = dir.join(format!("c{i:02}.png"));
+                image(&p, 64, 64, i as u8);
+                item(&p)
+            })
+            .collect();
+        let cancel = AtomicBool::new(false);
+        let res = run(
+            &job(items, Destination::Folder(dir.join("out"))),
+            &Direct(m),
+            &cancel,
+            &|_, _| {
+                cancel.store(true, Ordering::SeqCst);
+            },
+        );
+        let done = res
+            .iter()
+            .filter(|o| matches!(o, Outcome::Done { .. }))
+            .count();
+        let cancelled = res
+            .iter()
+            .filter(|o| matches!(o, Outcome::Cancelled { .. }))
+            .count();
+        assert!(
+            (1..=2).contains(&done),
+            "only the files already running finish (2 workers): {done}"
+        );
+        assert_eq!(done + cancelled, 20);
+        assert_eq!(std::fs::read_dir(dir.join("out")).unwrap().count(), done);
+        assert!(temps_left(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Edits included: a quarter turn and a crop reach the result (G5's arguments).
+    #[test]
+    fn stored_edits_are_applied() {
+        let Some(m) = magick() else {
+            eprintln!("SKIPPED: no magick");
+            return;
+        };
+        let dir = scratch("edits");
+        let a = dir.join("e.png");
+        image(&a, 40, 20, 5);
+        let mut it = item(&a);
+        it.orientation = 6;
+        it.crop = Some((0.0, 0.0, 1.0, 0.5));
+        let mut j = job(vec![it.clone()], Destination::Folder(dir.join("out")));
+        j.recipe.clear();
+        let res = run(&j, &Direct(m.clone()), &AtomicBool::new(false), &|_, _| {});
+        let Outcome::Done { output, .. } = &res[0] else {
+            panic!("{res:?}")
+        };
+        assert_eq!(
+            image::image_dimensions(output).unwrap(),
+            (20, 20),
+            "turned to 20x40, top half kept"
+        );
+        // and without them, the file as it is
+        j.include_edits = false;
+        j.destination = Destination::Folder(dir.join("out2"));
+        let res = run(&j, &Direct(m), &AtomicBool::new(false), &|_, _| {});
+        let Outcome::Done { output, .. } = &res[0] else {
+            panic!("{res:?}")
+        };
+        assert_eq!(image::image_dimensions(output).unwrap(), (40, 20));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

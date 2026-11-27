@@ -209,7 +209,11 @@ mod orient_tests {
 /// rounding rule for every path that crops (Save's [`crop_rgba`], the
 /// ImageMagick arguments in [`crate::magick`]), so they cannot disagree by a
 /// pixel. `None` for a degenerate (< 1px) result.
-pub fn crop_pixels(width: u32, height: u32, rect: (f64, f64, f64, f64)) -> Option<(u32, u32, u32, u32)> {
+pub fn crop_pixels(
+    width: u32,
+    height: u32,
+    rect: (f64, f64, f64, f64),
+) -> Option<(u32, u32, u32, u32)> {
     let (w, h) = (width as usize, height as usize);
     let (rx, ry, rw, rh) = rect;
     let x0 = ((rx.clamp(0.0, 1.0)) * w as f64).round() as usize;

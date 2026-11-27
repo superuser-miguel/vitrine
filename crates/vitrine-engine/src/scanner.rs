@@ -43,8 +43,17 @@ pub enum Change {
     Reappeared,
 }
 
-/// True if `path` has an indexable image extension.
+/// True if `path` has an indexable image extension. A batch run's temp file
+/// (`.vitrine-partial-…`, see [`crate::batch`]) is never one: a scan during a run
+/// would index a half-written file that vanishes a moment later.
 pub fn is_image_path(path: &Path) -> bool {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(crate::batch::is_temp_name)
+    {
+        return false;
+    }
     path.extension()
         .and_then(|e| e.to_str())
         .map(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
@@ -595,6 +604,14 @@ mod tests {
             }
         );
         assert!(db.paths_needing_enrichment(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn batch_temp_files_are_not_images() {
+        assert!(!is_image_path(Path::new(
+            "/p/.vitrine-partial-123-0-beach.jpg"
+        )));
+        assert!(is_image_path(Path::new("/p/.beach.jpg")));
     }
 
     #[test]

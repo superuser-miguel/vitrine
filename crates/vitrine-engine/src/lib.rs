@@ -30,6 +30,7 @@
 
 pub mod annotations;
 pub mod backup;
+pub mod batch;
 pub mod cache_evict;
 pub mod collections;
 pub mod db;
