@@ -204,6 +204,26 @@ mod orient_tests {
     }
 }
 
+/// The pixel rectangle `(x0, y0, w, h)` a normalized crop `rect` selects from a
+/// `width`×`height` image: each edge rounded, clamped inside the image. The one
+/// rounding rule for every path that crops (Save's [`crop_rgba`], the
+/// ImageMagick arguments in [`crate::magick`]), so they cannot disagree by a
+/// pixel. `None` for a degenerate (< 1px) result.
+pub fn crop_pixels(width: u32, height: u32, rect: (f64, f64, f64, f64)) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = (width as usize, height as usize);
+    let (rx, ry, rw, rh) = rect;
+    let x0 = ((rx.clamp(0.0, 1.0)) * w as f64).round() as usize;
+    let y0 = ((ry.clamp(0.0, 1.0)) * h as f64).round() as usize;
+    let cw = ((rw.clamp(0.0, 1.0)) * w as f64).round() as usize;
+    let ch = ((rh.clamp(0.0, 1.0)) * h as f64).round() as usize;
+    let cw = cw.min(w.saturating_sub(x0));
+    let ch = ch.min(h.saturating_sub(y0));
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    Some((x0 as u32, y0 as u32, cw as u32, ch as u32))
+}
+
 /// Extract a normalized-rect crop from tight/padded RGBA8. `rect` is
 /// `(x, y, w, h)` in [0,1] of the input image (display space — callers apply
 /// orientation first). Returns tight RGBA plus pixel dims; `None` for a
@@ -219,16 +239,8 @@ pub fn crop_rgba(
     if stride < w * 4 || src.len() < stride * h {
         return None;
     }
-    let (rx, ry, rw, rh) = rect;
-    let x0 = ((rx.clamp(0.0, 1.0)) * w as f64).round() as usize;
-    let y0 = ((ry.clamp(0.0, 1.0)) * h as f64).round() as usize;
-    let cw = ((rw.clamp(0.0, 1.0)) * w as f64).round() as usize;
-    let ch = ((rh.clamp(0.0, 1.0)) * h as f64).round() as usize;
-    let cw = cw.min(w.saturating_sub(x0));
-    let ch = ch.min(h.saturating_sub(y0));
-    if cw == 0 || ch == 0 {
-        return None;
-    }
+    let (x0, y0, cw, ch) = crop_pixels(width, height, rect)?;
+    let (x0, y0, cw, ch) = (x0 as usize, y0 as usize, cw as usize, ch as usize);
     let mut out = vec![0u8; cw * ch * 4];
     for row in 0..ch {
         let s = (y0 + row) * stride + x0 * 4;

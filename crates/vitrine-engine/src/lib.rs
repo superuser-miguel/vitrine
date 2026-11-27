@@ -39,6 +39,7 @@ pub mod exif;
 pub mod files;
 pub mod hash;
 pub mod lru;
+pub mod magick;
 pub mod png_meta;
 pub mod query;
 pub mod resize;
@@ -61,7 +62,7 @@ pub use files::{
 };
 pub use hash::{blake3_bytes, blake3_file, is_content_hash, phash_distance, phash_rgb8};
 pub use query::{Direction, Query, SortKey};
-pub use resize::{crop_rgba, encode_baked, orient_rgba, resize_rgba};
+pub use resize::{crop_pixels, crop_rgba, encode_baked, orient_rgba, resize_rgba};
 pub use scanner::{classify, walk_images, walk_library, Change, Reconcile, ScannedFile, Walk};
 pub use tags::Tag;
 pub use xmp::{sidecar_path, write_sidecar, SidecarOutcome, XmpMetadata};
