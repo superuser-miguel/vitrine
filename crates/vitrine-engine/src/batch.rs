@@ -35,9 +35,23 @@ pub enum Destination {
     Folder(PathBuf),
     /// Next to each original: `beach.jpg` → `beach<suffix>.jpg`.
     Beside { suffix: String },
-    /// Over each original. A byte copy of every original goes to `backup_dir` first.
-    Replace { backup_dir: PathBuf },
+    /// Over each original. A byte copy of every original is kept first.
+    Replace { backups: Backups },
 }
+
+/// Where Replace keeps the originals.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Backups {
+    /// In an `Originals` folder next to each original (the owner's choice,
+    /// 2026-11-27: easy to find, easy to delete, one per source folder).
+    /// The next rescan indexes them like any other file.
+    Beside,
+    /// All in one folder the user picked.
+    In(PathBuf),
+}
+
+/// The folder [`Backups::Beside`] uses inside each original's folder.
+pub const BACKUP_FOLDER: &str = "Originals";
 
 /// Output format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,7 +305,12 @@ fn process(
             free_name(&src_dir, &format!("{stem}{suffix}"), &ext, taken, None),
             None,
         ),
-        Destination::Replace { backup_dir } => {
+        Destination::Replace { backups } => {
+            let backup_dir = match backups {
+                Backups::Beside => src_dir.join(BACKUP_FOLDER),
+                Backups::In(dir) => dir.clone(),
+            };
+            let backup_dir = &backup_dir;
             if let Err(e) = std::fs::create_dir_all(backup_dir) {
                 return write_err(format!("couldn't create {}: {e}", backup_dir.display()));
             }
@@ -696,7 +715,7 @@ mod tests {
             &job(
                 vec![it.clone()],
                 Destination::Replace {
-                    backup_dir: dir.join("Originals"),
+                    backups: Backups::Beside,
                 },
             ),
             &Direct(m),
@@ -735,6 +754,67 @@ mod tests {
     }
 
     #[test]
+    fn backups_go_next_to_each_original() {
+        let Some(m) = magick() else {
+            eprintln!("SKIPPED: no magick");
+            return;
+        };
+        let dir = scratch("backups");
+        for d in ["a", "b"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            image(&dir.join(d).join("x.png"), 8, 8, d.as_bytes()[0]);
+        }
+        let items = vec![item(&dir.join("a/x.png")), item(&dir.join("b/x.png"))];
+        let res = run(
+            &job(
+                items.clone(),
+                Destination::Replace {
+                    backups: Backups::Beside,
+                },
+            ),
+            &Direct(m.clone()),
+            &AtomicBool::new(false),
+            &|_, _| {},
+        );
+        for (o, d) in res.iter().zip(["a", "b"]) {
+            let Outcome::Done { backup, .. } = o else {
+                panic!("{o:?}")
+            };
+            assert_eq!(
+                backup.as_deref(),
+                Some(dir.join(d).join("Originals/x.png").as_path())
+            );
+        }
+        // a chosen folder: both in it, the second renamed
+        let res = run(
+            &job(
+                items,
+                Destination::Replace {
+                    backups: Backups::In(dir.join("kept")),
+                },
+            ),
+            &Direct(m),
+            &AtomicBool::new(false),
+            &|_, _| {},
+        );
+        let names: Vec<_> = res
+            .iter()
+            .map(|o| match o {
+                Outcome::Done { backup, .. } => backup
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                o => panic!("{o:?}"),
+            })
+            .collect();
+        assert_eq!(names, ["x.png", "x-2.png"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn replace_with_a_new_format() {
         let Some(m) = magick() else {
             eprintln!("SKIPPED: no magick");
@@ -746,7 +826,7 @@ mod tests {
         let mut j = job(
             vec![item(&a)],
             Destination::Replace {
-                backup_dir: dir.join("Originals"),
+                backups: Backups::Beside,
             },
         );
         j.format = Format::Jpeg;
