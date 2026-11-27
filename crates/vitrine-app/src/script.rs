@@ -137,6 +137,39 @@ pub struct SortProvider {
     key: Function,
 }
 
+/// A colour-tool recipe registered via `vitrine.register_filter` (§16.2, §16.4).
+pub struct FilterProvider {
+    /// The recipe's name in the Process view.
+    pub name: String,
+    pub description: String,
+    /// The script that registered it (`starter:<stem>` for the built-in set).
+    pub script: String,
+    /// Checked declarations, in the order the controls appear.
+    pub params: Vec<crate::recipes::Param>,
+    /// `replaces = "<built-in name>"`: hide that built-in recipe. The only way a
+    /// recipe replaces another; without it a same-named recipe is listed beside it.
+    pub replaces: Option<String>,
+    args: Function,
+}
+
+/// What the Process view lists. A built-in recipe is hidden only by a script
+/// that says `replaces = "<its name>"`; same-named recipes otherwise stay side
+/// by side, told apart by their file. `index` addresses [`ScriptHost::filter_args`].
+#[derive(Clone, Debug)]
+pub struct FilterInfo {
+    pub index: usize,
+    pub name: String,
+    /// What the list shows: the name, plus ` · <file>.lua` for a script's recipe
+    /// whose name is also used by another listed recipe.
+    pub label: String,
+    pub description: String,
+    pub script: String,
+    pub params: Vec<crate::recipes::Param>,
+}
+
+/// Script names the starter recipes load under.
+pub const STARTER_PREFIX: &str = "starter:";
+
 /// The Lua host. Owns one VM and is `Send`, so it can be handed to a worker —
 /// §16.2 forbids scripts from running anywhere near the main loop.
 ///
@@ -155,6 +188,7 @@ pub struct ScriptHost {
     /// Lua; read by the hook to decide when a call has run away.
     fires: Arc<AtomicU32>,
     providers: Arc<Mutex<Vec<SortProvider>>>,
+    filters: Arc<Mutex<Vec<FilterProvider>>>,
 }
 
 impl ScriptHost {
@@ -232,6 +266,7 @@ impl ScriptHost {
             lua,
             fires,
             providers,
+            filters: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -259,6 +294,7 @@ impl ScriptHost {
     /// accumulating a duplicate menu entry per save.
     pub fn load_str(&self, name: &str, src: &str) -> Result<(), ScriptError> {
         self.lock().retain(|p| p.script != name);
+        self.lock_filters().retain(|f| f.script != name);
 
         let err = |e: mlua::Error| ScriptError {
             script: name.to_string(),
@@ -292,6 +328,51 @@ impl ScriptHost {
             })
             .map_err(err)?;
         vitrine.set("register_sort", register).map_err(err)?;
+
+        let filters = self.filters.clone();
+        let owner = name.to_string();
+        let register_filter = self
+            .lua
+            .create_function(move |_, spec: Table| {
+                let fname: String = spec.get("name")?;
+                if fname.trim().is_empty() {
+                    return Err(mlua::Error::runtime(
+                        "register_filter: `name` must be a non-empty string",
+                    ));
+                }
+                let args: Function = spec.get("args").map_err(|_| {
+                    mlua::Error::runtime(format!(
+                        "register_filter `{fname}`: `args` must be a function"
+                    ))
+                })?;
+                let description: Option<String> = spec.get("description")?;
+                let replaces: Option<String> = spec
+                    .get::<Option<String>>("replaces")?
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty());
+                let raw = match spec.get::<Option<Table>>("params")? {
+                    Some(t) => read_params(&t)?,
+                    None => Vec::new(),
+                };
+                let params = crate::recipes::check_params(raw)
+                    .map_err(|e| mlua::Error::runtime(format!("register_filter `{fname}`: {e}")))?;
+                filters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(FilterProvider {
+                        name: fname,
+                        description: description.unwrap_or_default(),
+                        script: owner.clone(),
+                        params,
+                        replaces,
+                        args,
+                    });
+                Ok(())
+            })
+            .map_err(err)?;
+        vitrine
+            .set("register_filter", register_filter)
+            .map_err(err)?;
 
         self.enter();
         // Limit 2: text only.
@@ -342,6 +423,163 @@ impl ScriptHost {
             }
         }
         errors
+    }
+
+    fn lock_filters(&self) -> MutexGuard<'_, Vec<FilterProvider>> {
+        self.filters.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Load the built-in recipes ([`crate::recipes::STARTER`]). Call before the
+    /// user's scripts; a user recipe with the same name shadows one of these.
+    pub fn load_starter(&self) -> Vec<ScriptError> {
+        crate::recipes::STARTER
+            .iter()
+            .filter_map(|(stem, src)| self.load_str(&format!("{STARTER_PREFIX}{stem}"), src).err())
+            .collect()
+    }
+
+    /// The recipes to offer, in registration order, a starter recipe hidden
+    /// when a user script registers the same name.
+    pub fn filters(&self) -> Vec<FilterInfo> {
+        let all = self.lock_filters();
+        let is_starter = |f: &FilterProvider| f.script.starts_with(STARTER_PREFIX);
+        let visible: Vec<(usize, &FilterProvider)> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                !(is_starter(f)
+                    && all
+                        .iter()
+                        .any(|g| !is_starter(g) && g.replaces.as_deref() == Some(f.name.as_str())))
+            })
+            .collect();
+        visible
+            .iter()
+            .map(|(index, f)| {
+                let shared = visible.iter().filter(|(_, g)| g.name == f.name).count() > 1;
+                FilterInfo {
+                    index: *index,
+                    name: f.name.clone(),
+                    label: if shared && !is_starter(f) {
+                        format!("{} · {}.lua", f.name, f.script)
+                    } else {
+                        f.name.clone()
+                    },
+                    description: f.description.clone(),
+                    script: f.script.clone(),
+                    params: f.params.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Plain-language notices about recipe names, for the same channel as script
+    /// errors. Stable text, so the caller can show only the ones it hasn't shown
+    /// before ([`crate::recipes::fresh_notices`]): once per change, not per reload.
+    pub fn filter_notices(&self) -> Vec<String> {
+        let all = self.lock_filters();
+        let is_starter = |f: &FilterProvider| f.script.starts_with(STARTER_PREFIX);
+        let mut out = Vec::new();
+        for f in all.iter().filter(|f| !is_starter(f)) {
+            if let Some(r) = &f.replaces {
+                if !all.iter().any(|g| is_starter(g) && &g.name == r) {
+                    out.push(format!(
+                        "{}.lua: `replaces = \"{r}\"` matches no built-in recipe; both stay listed",
+                        f.script
+                    ));
+                }
+                continue;
+            }
+            // compare with what is listed: a built-in some script replaces is hidden
+            let hidden = |g: &FilterProvider| {
+                is_starter(g)
+                    && all
+                        .iter()
+                        .any(|h| !is_starter(h) && h.replaces.as_deref() == Some(g.name.as_str()))
+            };
+            if let Some(g) = all
+                .iter()
+                .find(|g| g.name == f.name && !std::ptr::eq(*g, f) && !hidden(g))
+            {
+                let other = if is_starter(g) {
+                    "a built-in recipe".to_string()
+                } else {
+                    format!("{}.lua", g.script)
+                };
+                let hint = if is_starter(g) {
+                    format!(
+                        " — rename it in the file, or add `replaces = \"{}\"` to use yours instead",
+                        f.name
+                    )
+                } else {
+                    " — rename one of them in its file".to_string()
+                };
+                out.push(format!(
+                    "{}.lua calls its recipe \u{201c}{}\u{201d}, like {other}; both are listed{hint}",
+                    f.script, f.name
+                ));
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The `magick` arguments recipe `index` gives for `values` (whatever the UI
+    /// holds: coerced into the declared ranges first, see [`crate::recipes::coerce`]),
+    /// checked before they are handed back.
+    pub fn filter_args(
+        &self,
+        index: usize,
+        values: &std::collections::HashMap<String, crate::recipes::ParamValue>,
+    ) -> Result<Vec<String>, ScriptError> {
+        use crate::recipes::ParamValue;
+        let (script, name, params, args) = {
+            let all = self.lock_filters();
+            let f = all.get(index).ok_or_else(|| ScriptError {
+                script: "<host>".into(),
+                message: format!("no recipe at index {index}"),
+            })?;
+            (
+                f.script.clone(),
+                f.name.clone(),
+                f.params.clone(),
+                f.args.clone(),
+            )
+        };
+        let err = |m: String| ScriptError {
+            script: script.clone(),
+            message: format!("{name}: {m}"),
+        };
+        let table = self.lua.create_table().map_err(|e| err(e.to_string()))?;
+        for (key, v) in crate::recipes::coerce(&params, values) {
+            let r = match v {
+                ParamValue::Num(n) => table.set(key, n),
+                ParamValue::Int(i) => table.set(key, i),
+                ParamValue::Text(t) => table.set(key, t),
+                ParamValue::Bool(b) => table.set(key, b),
+            };
+            r.map_err(|e| err(e.to_string()))?;
+        }
+        self.enter();
+        let out: Value = args.call(table).map_err(|e| err(e.to_string()))?;
+        let Value::Table(list) = out else {
+            return Err(err(format!(
+                "args returned {}, expected a list of arguments",
+                out.type_name()
+            )));
+        };
+        let raw = list
+            .sequence_values::<Value>()
+            .map(|v| match v {
+                Ok(Value::String(s)) => Ok(s.to_string_lossy().to_string()),
+                Ok(Value::Integer(i)) => Ok(i.to_string()),
+                Ok(Value::Number(n)) => Ok(crate::recipes::fmt_num(n)),
+                Ok(other) => Err(other.type_name().to_string()),
+                Err(e) => Err(e.to_string()),
+            })
+            .collect();
+        crate::recipes::check_args(raw).map_err(err)
     }
 
     /// Every registered sort order, in registration order.
@@ -404,6 +642,67 @@ impl ScriptHost {
         }
         Ok(t)
     }
+}
+
+/// `params = { {key=, label=, type=, min=, max=, step=, default=, options=}, … }`
+/// as plain data; [`crate::recipes::check_params`] judges it.
+fn read_params(t: &Table) -> mlua::Result<Vec<crate::recipes::RawParam>> {
+    use crate::recipes::{ParamValue, RawParam};
+    let mut out = Vec::new();
+    for (i, v) in t.sequence_values::<Value>().enumerate() {
+        let Value::Table(p) = v? else {
+            return Err(mlua::Error::runtime(format!(
+                "register_filter: param {} must be a table",
+                i + 1
+            )));
+        };
+        let num = |k: &str| -> mlua::Result<Option<f64>> {
+            Ok(match p.get::<Value>(k)? {
+                Value::Integer(n) => Some(n as f64),
+                Value::Number(n) => Some(n),
+                _ => None,
+            })
+        };
+        let default = match p.get::<Value>("default")? {
+            Value::Integer(n) => Some(ParamValue::Int(n)),
+            Value::Number(n) => Some(ParamValue::Num(n)),
+            Value::String(s) => Some(ParamValue::Text(s.to_string_lossy().to_string())),
+            Value::Boolean(b) => Some(ParamValue::Bool(b)),
+            _ => None,
+        };
+        let mut options = Vec::new();
+        if let Some(opts) = p.get::<Option<Table>>("options")? {
+            for o in opts.sequence_values::<Value>() {
+                match o? {
+                    Value::String(s) => {
+                        let s = s.to_string_lossy().to_string();
+                        options.push((s.clone(), s));
+                    }
+                    Value::Table(o) => {
+                        let value: String = o.get("value")?;
+                        let label: Option<String> = o.get("label")?;
+                        options.push((value.clone(), label.unwrap_or(value)));
+                    }
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "register_filter: an option is a string or {value=, label=}",
+                        ))
+                    }
+                }
+            }
+        }
+        out.push(RawParam {
+            key: p.get("key")?,
+            label: p.get("label")?,
+            kind: p.get("type")?,
+            min: num("min")?,
+            max: num("max")?,
+            step: num("step")?,
+            default,
+            options,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -572,6 +871,342 @@ mod tests {
         .unwrap();
         host.load_str("s", src).unwrap();
         assert_eq!(host.providers().len(), 2);
+    }
+
+    // ---- register_filter (§16.2, §16.4; groundwork G7) -------------------------
+
+    use crate::recipes::{ParamKind, ParamValue};
+    use std::collections::HashMap;
+
+    fn vals(v: &[(&str, ParamValue)]) -> HashMap<String, ParamValue> {
+        v.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+
+    #[test]
+    fn a_recipe_registers_and_builds_arguments() {
+        let host = host_with(
+            r#"
+            vitrine.register_filter {
+              name = "Mod",
+              description = "test",
+              params = {
+                { key = "b", label = "Brightness", type = "int", min = 0, max = 200, default = 100 },
+                { key = "g", type = "float", min = 0.2, max = 5, default = 1 },
+                { key = "m", type = "enum", options = { "x", { value = "y", label = "Why" } }, default = "y" },
+                { key = "on", type = "bool", default = true },
+              },
+              args = function(p)
+                return { "-modulate", string.format("%d", p.b), "-gamma", p.g, p.m, tostring(p.on) }
+              end,
+            }
+            "#,
+        );
+        let f = host.filters();
+        assert_eq!(
+            (f.len(), f[0].name.as_str(), f[0].params.len()),
+            (1, "Mod", 4)
+        );
+        assert_eq!(f[0].params[0].label, "Brightness");
+        assert!(
+            matches!(&f[0].params[2].kind, ParamKind::Enum { options } if options[1] == ("y".into(), "Why".into()))
+        );
+        // defaults
+        assert_eq!(
+            host.filter_args(0, &HashMap::new()).unwrap(),
+            ["-modulate", "100", "-gamma", "1", "y", "true"]
+        );
+        // whatever the UI holds is brought into range first
+        let a = host
+            .filter_args(
+                0,
+                &vals(&[
+                    ("b", ParamValue::Num(250.4)),
+                    ("g", ParamValue::Num(0.5)),
+                    ("m", ParamValue::Text("x".into())),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(a, ["-modulate", "200", "-gamma", "0.5", "x", "true"]);
+    }
+
+    #[test]
+    fn bad_declarations_name_the_script_and_recipe() {
+        let host = ScriptHost::new().unwrap();
+        let e = host
+            .load_str(
+                "mine",
+                r#"vitrine.register_filter{ name = "Bad", params = {{ key = "x", type = "float", min = 5, max = 1, default = 2 }}, args = function() return {} end }"#,
+            )
+            .unwrap_err();
+        assert_eq!(e.script, "mine");
+        assert!(
+            e.message.contains("`Bad`") && e.message.contains("below"),
+            "{}",
+            e.message
+        );
+        let e = host
+            .load_str("mine", r#"vitrine.register_filter{ name = "NoArgs" }"#)
+            .unwrap_err();
+        assert!(
+            e.message.contains("`args` must be a function"),
+            "{}",
+            e.message
+        );
+        assert!(host.filters().is_empty());
+    }
+
+    #[test]
+    fn what_a_recipe_returns_is_checked() {
+        let host = host_with(
+            r#"
+            vitrine.register_filter{ name = "Writes", args = function() return { "-write", "/tmp/x.png" } end }
+            vitrine.register_filter{ name = "Table", args = function() return { {} } end }
+            vitrine.register_filter{ name = "Nil", args = function() end }
+            vitrine.register_filter{ name = "Spin", args = function() while true do end end }
+            vitrine.register_filter{ name = "Empty", args = function() return {} end }
+            "#,
+        );
+        let msg = |i| host.filter_args(i, &HashMap::new()).unwrap_err().message;
+        assert!(msg(0).contains("not allowed"), "{}", msg(0));
+        assert!(msg(1).contains("argument 1 is a table"), "{}", msg(1));
+        assert!(msg(2).contains("expected a list"), "{}", msg(2));
+        assert!(msg(3).contains("too long"), "{}", msg(3));
+        assert!(host.filter_args(4, &HashMap::new()).unwrap().is_empty());
+        assert_eq!(
+            host.filter_args(0, &HashMap::new()).unwrap_err().script,
+            "test"
+        );
+    }
+
+    #[test]
+    fn reload_replaces_filters_and_same_names_are_listed_side_by_side() {
+        let host = ScriptHost::new().unwrap();
+        assert!(host.load_starter().is_empty(), "every starter recipe loads");
+        let starters = host.filters().len();
+        assert_eq!(starters, crate::recipes::STARTER.len());
+        assert!(host.filter_notices().is_empty());
+
+        let src = r#"vitrine.register_filter{ name = "Sharpen", args = function() return { "-sharpen", "0x2" } end }"#;
+        host.load_str("my-sharpen", src).unwrap();
+        host.load_str("my-sharpen", src).unwrap(); // reload: still one
+        let f = host.filters();
+        assert_eq!(f.len(), starters + 1, "nothing is replaced unless asked");
+        let labels: Vec<_> = f
+            .iter()
+            .filter(|i| i.name == "Sharpen")
+            .map(|i| i.label.as_str())
+            .collect();
+        assert_eq!(labels, ["Sharpen", "Sharpen · my-sharpen.lua"]);
+        assert_eq!(
+            host.filter_notices(),
+            ["my-sharpen.lua calls its recipe \u{201c}Sharpen\u{201d}, like a built-in recipe; both are listed \
+              — rename it in the file, or add `replaces = \"Sharpen\"` to use yours instead"]
+        );
+    }
+
+    #[test]
+    fn replaces_hides_the_built_in_quietly() {
+        let host = ScriptHost::new().unwrap();
+        assert!(host.load_starter().is_empty());
+        let starters = host.filters().len();
+        host.load_str(
+            "my-sharpen",
+            r#"vitrine.register_filter{ name = "Sharpen", replaces = "Sharpen", args = function() return { "-sharpen", "0x2" } end }"#,
+        )
+        .unwrap();
+        let f = host.filters();
+        assert_eq!(f.len(), starters);
+        let s = f.iter().find(|i| i.name == "Sharpen").unwrap();
+        assert_eq!(
+            (s.label.as_str(), s.script.as_str()),
+            ("Sharpen", "my-sharpen")
+        );
+        assert_eq!(
+            host.filter_args(s.index, &HashMap::new()).unwrap(),
+            ["-sharpen", "0x2"]
+        );
+        assert!(
+            host.filter_notices().is_empty(),
+            "asked for, so nothing to say"
+        );
+
+        // under its own name it can still replace a built-in
+        host.load_str(
+            "crisp",
+            r#"vitrine.register_filter{ name = "Crisp", replaces = "Grayscale", args = function() return {} end }"#,
+        )
+        .unwrap();
+        assert!(!host.filters().iter().any(|i| i.name == "Grayscale"));
+
+        // a typo is reported, and hides nothing
+        host.load_str(
+            "typo",
+            r#"vitrine.register_filter{ name = "Mine", replaces = "Sharpn", args = function() return {} end }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            host.filter_notices(),
+            ["typo.lua: `replaces = \"Sharpn\"` matches no built-in recipe; both stay listed"]
+        );
+    }
+
+    #[test]
+    fn two_scripts_with_one_name_are_both_labelled() {
+        let host = ScriptHost::new().unwrap();
+        for s in ["a", "b"] {
+            host.load_str(
+                s,
+                r#"vitrine.register_filter{ name = "Warm", args = function() return {} end }"#,
+            )
+            .unwrap();
+        }
+        let labels: Vec<_> = host.filters().into_iter().map(|i| i.label).collect();
+        assert_eq!(labels, ["Warm · a.lua", "Warm · b.lua"]);
+        let n = host.filter_notices();
+        assert_eq!(n.len(), 2);
+        assert!(
+            n[0].contains("like b.lua") && n[0].ends_with("rename one of them in its file"),
+            "{}",
+            n[0]
+        );
+    }
+
+    /// The starter set: each recipe's default arguments, pinned.
+    #[test]
+    fn starter_recipes_default_arguments() {
+        let host = ScriptHost::new().unwrap();
+        assert!(host.load_starter().is_empty());
+        let got: Vec<(String, Vec<String>)> = host
+            .filters()
+            .iter()
+            .map(|f| {
+                (
+                    f.name.clone(),
+                    host.filter_args(f.index, &HashMap::new()).unwrap(),
+                )
+            })
+            .collect();
+        let want: Vec<(&str, Vec<&str>)> = vec![
+            ("Enhance", vec!["-auto-level"]),
+            ("Adjust colours", vec![]),
+            ("Levels", vec!["-level", "0%,100%,1"]),
+            (
+                "Equalize",
+                vec![
+                    "-colorspace",
+                    "Lab",
+                    "-channel",
+                    "R",
+                    "-equalize",
+                    "+channel",
+                    "-colorspace",
+                    "sRGB",
+                ],
+            ),
+            ("Sharpen", vec!["-unsharp", "0x1+1+0.02"]),
+            ("Grayscale", vec!["-grayscale", "Rec709Luma"]),
+            ("Convert", vec!["-quality", "90"]),
+        ];
+        assert_eq!(got.len(), want.len());
+        for ((gn, ga), (wn, wa)) in got.iter().zip(&want) {
+            assert_eq!(
+                (
+                    gn.as_str(),
+                    ga.iter().map(String::as_str).collect::<Vec<_>>()
+                ),
+                (*wn, wa.clone())
+            );
+        }
+    }
+
+    /// Every starter recipe, at its defaults and at both ends of every control,
+    /// gives arguments the real magick accepts and turns into a picture.
+    #[test]
+    fn starter_recipes_run_in_magick() {
+        let magick = std::env::var_os("VITRINE_MAGICK")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::process::Command::new("magick")
+                    .arg("-version")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|_| "magick".into())
+            });
+        let Some(magick) = magick else {
+            eprintln!("SKIPPED: no magick");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("vitrine-g7-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.png");
+        // a real PNG (not magick's gradient: generator, which the helper's policy
+        // refuses: it allows image files only), a red-to-blue ramp
+        let (w, h) = (48u32, 32u32);
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let t = ((i % w) * 255 / (w - 1)) as u8;
+                [255 - t, 40, t, 255]
+            })
+            .collect();
+        std::fs::write(
+            &input,
+            vitrine_engine::encode_baked(&rgba, w, h, "png").unwrap(),
+        )
+        .unwrap();
+        let host = ScriptHost::new().unwrap();
+        assert!(host.load_starter().is_empty());
+        let mut runs = 0;
+        for f in host.filters() {
+            let mut cases: Vec<HashMap<String, ParamValue>> = vec![HashMap::new()];
+            for p in &f.params {
+                match &p.kind {
+                    ParamKind::Float { min, max, .. } => {
+                        cases.push(vals(&[(&p.key, ParamValue::Num(*min))]));
+                        cases.push(vals(&[(&p.key, ParamValue::Num(*max))]));
+                    }
+                    ParamKind::Int { min, max } => {
+                        cases.push(vals(&[(&p.key, ParamValue::Int(*min))]));
+                        cases.push(vals(&[(&p.key, ParamValue::Int(*max))]));
+                    }
+                    ParamKind::Enum { options } => {
+                        for (v, _) in options {
+                            cases.push(vals(&[(&p.key, ParamValue::Text(v.clone()))]));
+                        }
+                    }
+                    ParamKind::Bool => {
+                        cases.push(vals(&[(&p.key, ParamValue::Bool(true))]));
+                        cases.push(vals(&[(&p.key, ParamValue::Bool(false))]));
+                    }
+                }
+            }
+            for (i, c) in cases.iter().enumerate() {
+                let args = host.filter_args(f.index, c).unwrap();
+                let out = dir.join(format!("{}-{i}.jpg", f.name.replace(' ', "_")));
+                let st = std::process::Command::new(&magick)
+                    .arg(&input)
+                    .args(&args)
+                    .arg(&out)
+                    .output()
+                    .unwrap();
+                assert!(
+                    st.status.success(),
+                    "{} {args:?}: {}",
+                    f.name,
+                    String::from_utf8_lossy(&st.stderr)
+                );
+                assert!(
+                    std::fs::metadata(&out)
+                        .map(|m| m.len() > 0)
+                        .unwrap_or(false),
+                    "{} {args:?} wrote nothing",
+                    f.name
+                );
+                runs += 1;
+            }
+        }
+        assert!(runs >= 30, "only {runs} runs");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A key returning something uncomparable is an error, not a silent

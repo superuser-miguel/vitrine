@@ -188,9 +188,9 @@ the fly to thumbnails, which would break priority 2.
 
 | Tier | What | Trust | Status |
 |---|---|---|---|
-| **E1 — Lua scripts** | `register_sort` today; `register_filter` (recipes) next | Trusted user configuration, like a shell alias. Guardrails, not armour: text chunks only, no `io`/`os`/`load`/`require`, ~1M instructions and 64 MiB per call | Shipped |
+| **E1 — Lua scripts** | `register_sort`; `register_filter` (colour-tool recipes, G7) | Trusted user configuration, like a shell alias. Guardrails, not armour: text chunks only, no `io`/`os`/`load`/`require`, ~1M instructions and 64 MiB per call | Shipped |
 | **E2 — Helpers** | External tools as Flatpak extensions `…Vitrine.Helper.<name>`, mounted at `/app/helpers/<name>`, built and signed into `vitrine-repo` beside the app | Contained: a `policy.xml` allow-list plus `flatpak-spawn --sandbox` per job (no network, only its input and output) | Slot shipped in 0.4.1; ImageMagick published |
-| **E3 — Colour tools** | gThumb's Enhance / Adjust / Equalize as ImageMagick recipes in a Process view | As E2 | Groundwork G1–G4 done; G5–G7 next |
+| **E3 — Colour tools** | gThumb's Enhance / Adjust / Equalize as ImageMagick recipes in a Process view | As E2 | Groundwork G0–G7 done (no UI yet): stored edits as magick arguments, the batch runner, `register_filter` + 7 starter recipes. Next: the Process view |
 | **E4 — WASM** | Untrusted or compute-heavy plugins (auto-tagging, embeddings) | The only tier for code from strangers | Not scheduled |
 
 A missing helper means its feature never appears: no error, no dialog. The

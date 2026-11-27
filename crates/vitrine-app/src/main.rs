@@ -18,6 +18,7 @@ mod image_object;
 mod index;
 mod navigation;
 mod preferences;
+mod recipes;
 mod script;
 mod settings;
 mod thumbnails;
