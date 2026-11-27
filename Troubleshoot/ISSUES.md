@@ -1105,6 +1105,25 @@ hash and survive any cleanup. Whether to retire them is the owner's call.
 
 ---
 
+### V-51 · "Write Metadata Sidecars" overwrites darktable's sidecars · `CONFIRMED` (by reading the code) · **OPEN**
+
+Found 2026-11-27 while reviewing the darktable-cli concept. `sidecar_path`
+(`vitrine-engine/src/xmp.rs`) names the file `<full name>.xmp`, e.g.
+`DSC_4127.NEF.xmp`: exactly darktable's sidecar name. `write_xmp_sidecars`
+(`window.rs`, the main menu's "Write Metadata Sidecars") then writes it with a
+plain `std::fs::write`, so it **replaces whatever is there without reading it**.
+On RAWs the owner has edited in darktable, that destroys darktable's edit
+history (`darktable:history`). Priority 1 (never lose what the user recorded),
+even though it only bites when both tools are used on the same files. Not
+observed in use. The same write is also non-atomic, and failures are silent.
+
+> **Fix (not started):** never replace a sidecar that holds anything Vitrine
+> didn't write: merge Vitrine's three fields (`xmp:Rating`, `dc:description`,
+> `dc:subject`) into an existing packet, or skip it and say so in the toast.
+> Write to a temp file and rename. Needed before any darktable add-on work.
+
+---
+
 ## Tier 4 — Open questions.
 
 ### V-15 · `Adwaita-CRITICAL: Page 'Viewer' is not in the navigation stack` · `CONFIRMED` · **FIXED — verified in use** (0 CRITICAL across 4 runs)
