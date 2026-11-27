@@ -127,6 +127,10 @@ mod imp {
         #[template_child]
         pub save_as_row: TemplateChild<adw::ActionRow>,
         #[template_child]
+        pub colour_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub adjust_colours_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
         pub crop_area: TemplateChild<gtk::DrawingArea>,
         #[template_child]
         pub crop_confirm_box: TemplateChild<gtk::Box>,
@@ -276,6 +280,8 @@ mod imp {
                 redo_button: Default::default(),
                 save_row: Default::default(),
                 save_as_row: Default::default(),
+                colour_group: Default::default(),
+                adjust_colours_row: Default::default(),
                 crop_area: Default::default(),
                 crop_confirm_box: Default::default(),
                 crop_confirm_button: Default::default(),
@@ -1063,6 +1069,17 @@ impl VitrineViewer {
             #[weak(rename_to = v)]
             self,
             move |_| v.save_as()
+        ));
+        // Colour tools: the Process view for the image on screen. The row is
+        // there only with the add-on, like every other way in.
+        imp.colour_group
+            .set_visible(crate::helpers::get().magick.is_some());
+        imp.adjust_colours_row.connect_activated(glib::clone!(
+            #[weak(rename_to = v)]
+            self,
+            move |_| {
+                let _ = v.activate_action("win.process-viewed", None);
+            }
         ));
         imp.save_row.connect_activated(glib::clone!(
             #[weak(rename_to = v)]
@@ -1862,6 +1879,16 @@ impl VitrineViewer {
             .cache
             .borrow_mut()
             .put(uri.to_string(), texture.clone(), cost);
+    }
+
+    /// The image on screen, for the window (the Process view opens on it).
+    pub fn current_item(&self) -> Option<ImageObject> {
+        self.item_at(self.current_position())
+    }
+
+    /// Dev aid: open the edit card.
+    pub fn show_edit_card_for_dev(&self) {
+        self.imp().edit_button.set_active(true);
     }
 
     fn current_position(&self) -> u32 {

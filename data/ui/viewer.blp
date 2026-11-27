@@ -176,6 +176,22 @@ template $VitrineViewer: Adw.NavigationPage {
             }
           }
 
+          // Colour tools: shown only with the ImageMagick add-on (viewer.rs).
+          Adw.PreferencesGroup colour_group {
+            visible: false;
+
+            Adw.ActionRow adjust_colours_row {
+              title: _("Adjust Colours…");
+              subtitle: _("Enhance, levels, sharpen and more, with a preview");
+              activatable: true;
+
+              [suffix]
+              Gtk.Image {
+                icon-name: "go-next-symbolic";
+              }
+            }
+          }
+
           Adw.PreferencesGroup {
             Adw.ActionRow save_row {
               title: _("Save");

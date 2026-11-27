@@ -2547,9 +2547,9 @@ impl VitrineWindow {
 
     /// Open the Process view on the images selected in the grid.
     fn show_process(&self) {
-        let imp = self.imp();
-        // The shortcut works window-wide; the view starts from the grid only.
-        let on_grid = imp
+        // The shortcut works window-wide; this way in starts from the grid.
+        let on_grid = self
+            .imp()
             .nav_view
             .visible_page()
             .and_then(|page| page.tag())
@@ -2558,13 +2558,37 @@ impl VitrineWindow {
         if !on_grid {
             return;
         }
-        // The grid's own thumbnails, where they are in memory, for the strip.
-        let load_px = self.icon_px().max(crate::grid_cell::MIN_LOAD_PX);
-        let cache = imp.thumb_cache.clone();
-        let targets: Vec<crate::process::Target> = self
+        let items = self
             .selected_positions()
             .into_iter()
             .filter_map(|pos| model.item(pos).and_downcast::<ImageObject>())
+            .collect();
+        self.open_process(items);
+    }
+
+    /// Open the Process view on the one image the viewer is showing (the edit
+    /// card's "Adjust Colours…"); Back returns to the viewer.
+    fn show_process_for_viewed(&self) {
+        let imp = self.imp();
+        let in_viewer = imp
+            .nav_view
+            .visible_page()
+            .and_then(|page| page.tag())
+            .is_some_and(|tag| tag == "viewer");
+        let item = imp.viewer.borrow().as_ref().and_then(|v| v.current_item());
+        if let (true, Some(item)) = (in_viewer, item) {
+            self.open_process(vec![item]);
+        }
+    }
+
+    /// Push the Process view holding `items` as they are now.
+    fn open_process(&self, items: Vec<ImageObject>) {
+        let imp = self.imp();
+        // The grid's own thumbnails, where they are in memory, for the strip.
+        let load_px = self.icon_px().max(crate::grid_cell::MIN_LOAD_PX);
+        let cache = imp.thumb_cache.clone();
+        let targets: Vec<crate::process::Target> = items
+            .into_iter()
             .filter_map(|item| {
                 Some(crate::process::Target {
                     path: item.file().path()?,
@@ -4000,6 +4024,14 @@ impl VitrineWindow {
             ));
             self.add_action(&process);
             self.update_process_action();
+
+            let viewed = gio::SimpleAction::new("process-viewed", None);
+            viewed.connect_activate(glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_, _| window.show_process_for_viewed()
+            ));
+            self.add_action(&viewed);
         }
 
         // Browse a folder by path — the viewer's Folder row activates this to
@@ -5121,6 +5153,32 @@ impl VitrineWindow {
         ) else {
             return;
         };
+        if what == "viewer" || what == "editcard" {
+            // The viewer's way in: open the first image, show the edit card,
+            // and (for "viewer") press its Adjust Colours… row.
+            self.open_viewer(0);
+            let what = what.to_string();
+            glib::timeout_add_seconds_local_once(
+                1,
+                glib::clone!(
+                    #[weak(rename_to = window)]
+                    self,
+                    move || {
+                        if let Some(viewer) = window.imp().viewer.borrow().as_ref() {
+                            viewer.show_edit_card_for_dev();
+                        }
+                        if what == "viewer" {
+                            gtk::prelude::ActionGroupExt::activate_action(
+                                &window,
+                                "process-viewed",
+                                None,
+                            );
+                        }
+                    }
+                ),
+            );
+            return;
+        }
         if what == "menu" {
             // The second image, with the first two selected: a click inside
             // the selection must keep both.
