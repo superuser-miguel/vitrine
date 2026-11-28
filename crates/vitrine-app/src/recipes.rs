@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 /// The starter set (§16.4: gThumb's Enhance / Adjust Colours / Equalize, plus
-/// levels, sharpen, grayscale and convert). Compiled in, so the colour tools are
+/// levels, local contrast, noise reduction, sharpen, grayscale and convert). Compiled in, so the colour tools are
 /// useful with zero scripting; a user recipe with the same `name` replaces one.
 pub const STARTER: &[(&str, &str)] = &[
     ("enhance", include_str!("../../../data/recipes/enhance.lua")),
@@ -28,6 +28,14 @@ pub const STARTER: &[(&str, &str)] = &[
     (
         "equalize",
         include_str!("../../../data/recipes/equalize.lua"),
+    ),
+    (
+        "local-contrast",
+        include_str!("../../../data/recipes/local-contrast.lua"),
+    ),
+    (
+        "reduce-noise",
+        include_str!("../../../data/recipes/reduce-noise.lua"),
     ),
     ("sharpen", include_str!("../../../data/recipes/sharpen.lua")),
     (
