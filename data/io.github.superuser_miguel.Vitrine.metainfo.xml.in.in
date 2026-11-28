@@ -48,6 +48,23 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.5.0" date="2026-11-27">
+      <description>
+        <p>
+          Colour tools. Select images and choose Process… to adjust colours,
+          sharpen, resize or convert them with ImageMagick recipes, watching
+          the result beside the original before anything is written.
+        </p>
+        <ul>
+          <li>A Process view with seven built-in recipes, a live before-and-after preview with a divider you drag, and a strip of the selected images.</li>
+          <li>Apply to a new folder, next to the originals, or in place with untouched backups kept in an Originals folder. Tags, ratings and collections stay with replaced images.</li>
+          <li>Save as JPEG, PNG, WebP, AVIF or JPEG XL, or keep each image's format.</li>
+          <li>Adjust Colours… in the viewer's edit card does the same for the image you are looking at.</li>
+          <li>Your own recipes: a Lua script can add one with vitrine.register_filter.</li>
+          <li>Needs the optional Colour Tools add-on, which runs in its own sandbox without network access. Preferences → Add-ons shows how to get it.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.1" date="2026-11-19">
       <description>
         <p>

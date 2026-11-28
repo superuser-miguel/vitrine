@@ -3,7 +3,7 @@
 *The short, living answer to "what are we building, and what comes next?"
 `PLAN.md` holds how Vitrine is built and why; this file holds what comes next and
 the order. "PLAN §N" below refers to the archived journal, `docs/history/PLAN-2026-07.md`. Re-read this before picking the next piece of work. Update it when
-a release ships or a decision changes. Last revised 2026-11-19, at v0.4.1. PLAN.md rewritten 2026-11-19; this file is next.*
+a release ships or a decision changes. Last revised 2026-11-27, at v0.5.0. PLAN.md rewritten 2026-11-19; this file is next.*
 
 ---
 
@@ -75,6 +75,7 @@ They don't change between releases.
 | 0.3.2 | 2026-10-08 | The review's data-safety set: Save keeps duplicates' annotations and never writes the wrong format (V-32–34), phantom catalog drops, the stuck banner, the Lua lock (V-35–37), viewer undo/prefetch (V-38), the scale fixes (V-39). Shipped with hand checks deferred to the soak checklist (owner's notes). |
 | 0.4.0 | 2026-11-18 | The index knows "offline": unreachable files parked, not sentinelled (V-40); `Reappeared` (V-41); mount-aware reconcile (V-42); thumbnail and viewer invalidation by mtime (V-43, V-44, V-49); navigation lifecycle (V-45–47); schema v7 (V-48); the dead portal rows retired (V-50, owner's call). |
 | 0.4.1 | 2026-11-19 | The add-on slot for helpers (`…Vitrine.Helper`, mounted at `/app/helpers`) and helper detection: groundwork G2 for the ImageMagick colour tools. No visible change. |
+| 0.5.0 | 2026-11-27 | **Colour tools** (E3, ahead of its slot): the Process view on the ImageMagick add-on. Seven recipes plus `vitrine.register_filter`, a live before/after preview, Apply to a new folder / beside / in place with backups, JPEG/PNG/WebP/AVIF/JPEG XL output, "Adjust Colours…" in the viewer. A damaged file is reported, never saved. |
 
 **Known debt (code review, 2026-10-06; full list in the vault note):** see §5
 for where each finding gets paid.
@@ -87,12 +88,14 @@ Each row is one theme, one clean build. Point releases (0.x.y) between them
 carry bug fixes from the review and from use. Order is a proposal; the owner
 decides when each starts. Nothing below is scheduled until it is.
 
+*Row 4 (colour tools) shipped early, as 0.5.0 on 2026-11-27, with the part of row 3 it needed (the add-on slot, the sandboxed runner, `register_filter`). The version numbers on the other rows predate that and will be renumbered when the next one starts.*
+
 | # | Version | Theme | What ships | Depends on | Goal it serves |
 |---|---|---|---|---|---|
 | 1 | **0.4** | **The index knows "offline"** | An explicit unreachable state instead of the 0×0 sentinel; `Reappeared` instead of re-hash; mount-point-aware reconcile; a one-time retry of the stuck files. The invalidation set (read `Thumb::MTime`; mtime in RAM/content keys). Navigation lifecycle fixes ride along. | — | 1. Structural debt that sidecars and rules would otherwise build on. |
 | 2 | **0.5** | **Your downloads know who made them (read-only)** | gallery-dl sidecar ingest as one more enricher: `sidecar_meta` (creator, site, URL, posted) + `sidecar_tags` in their own tables; a read-only **Source** section in Properties; creator/site predicates for smart collections. *No promotion into curated tags yet: that waits for the tagging redesign.* | 0.4 (offline sidecars are safe); the tag-flood decision (Phase 1 data favours separate tables). | 1 and 3: metadata arrives without touching the curated tags. |
 | 3 | **0.6** | **E2: helpers** | The add-extension point (PLAN §16.2/16.3): external tools as Flatpak extensions published through `vitrine-repo`; a run dialog with progress and cancel; `register_batch` / `register_filter`. First helper: ffmpeg frame capture, **or gallery-dl** (decided 2026-10-06: the download scripts and the download ledger belong in this tier; gallery-dl is the tool actually used daily, so it may be the better acceptance test). | The packaging decision (extension via the hosted repo vs. a host tool on `$PATH`), which gallery-dl makes harder: it is Python, and a fork. | 3. The seam's second tenant, and E3's prerequisite. |
-| 4 | **0.7** | **E3: colour tools** | gThumb's set (Enhance, Adjust, Equalize, levels) as ImageMagick recipes on E2's machinery, in a Process view, non-destructive, with before/after (PLAN §16.4). Possibly `darktable-cli` develop batches. | 0.6. | The feature wanted since July, built the way it was decided: its own build, on top of E2. |
+| 4 | **0.5.0, shipped** | **E3: colour tools** | gThumb's set (Enhance, Adjust, Equalize, levels) as ImageMagick recipes on E2's machinery, in a Process view, non-destructive, with before/after (PLAN §16.4). Possibly `darktable-cli` develop batches. | 0.6. | The feature wanted since July, built the way it was decided: its own build, on top of E2. |
 | 5 | **0.8** | **Find anything** | The other half of V-11: structured search over the `Query` the engine already has (tag, comment, rating, date, camera, creator), saved searches as smart collections, tags in fuzzy find. Built against the *current* tag model; adopts the redesigned one later. | 0.5 (creator predicate). | The index is the product; this is how it pays off at 288k files. |
 | 6 | **0.9** | **Tagging, redesigned** (design track; slot provisional) | The outcome of the tagging UI/UX rethink (§6): how tags are applied during a migration, where they're visible, whether people/sites/descriptive are different kinds, how sidecar creators are promoted. Includes Manage Tags, the popover, the filter, and whatever the sidebar needs, designed together. **Design first, then one release.** | The design pass (owner-led); 0.5's sidecar data to design against. | 1, and the first organising tool at library scale. |
 | 7 | **1.0** | **The 1.0** | A stability milestone, not a feature: every review finding closed; `window.rs` split (bookmarks, duplicates page, dev aids, a testable `LoadQueue`); CI with the Meson/metainfo job and the vendored-crate check; screenshots retaken; docs current; the two accepted `allow(dead_code)`s gone. **If the sidebar/folder-navigation rethink happens, it belongs here or with 0.9's tagging redesign, since both reshape the sidebar; one deliberate release, not two accidental ones.** | 1–6 shipped and soaked. | 2 (never slower) made auditable. |

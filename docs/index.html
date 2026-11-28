@@ -135,7 +135,7 @@
     <path d="M31 93 V74 C48 62 55 74 64 70 C76 65 84 78 97 72 V93 Z" fill="#db5a8f"/>
     <polygon points="42,35 64,35 34,93 12,93" fill="#fff" opacity="0.26"/>
   </svg>
-  <div class="badge">v0.4.0 — offline drives, fresh pictures, a leaner index</div>
+  <div class="badge">v0.5.0 — colour tools with a live before and after</div>
   <h1>Vitrine</h1>
   <p class="tagline">A fast, focused, catalog-aware image browser &amp; reviewer for GNOME.</p>
   <p class="lede">Browse <em>images that happen to be files</em> — Loupe's viewer, Nautilus's
@@ -169,8 +169,9 @@
 
 <section class="wrap" id="new">
   <h2>New since 0.3.0</h2>
-  <p class="sub">Three releases about trust: your drives, your edits and your index behave the way you'd expect, even when files move under them.</p>
+  <p class="sub">Colour tools in 0.5, after three releases about trust: your drives, your edits and your index behave the way you'd expect, even when files move under them.</p>
   <div class="grid">
+    <div class="card"><h3>Colour tools</h3><p>Select images and choose <em>Process…</em> to adjust colours, sharpen, resize or convert them. A divider you drag shows before and after as you move the sliders. Apply to a new folder, next to the originals, or in place with backups kept. Uses the optional Colour Tools add-on (ImageMagick, sandboxed, no network): <em>Preferences → Add-ons</em>. <em>0.5</em></p></div>
     <div class="card"><h3>Unplugged is not deleted</h3><p>Images on a drive that's unplugged, or behind file-chooser access that has expired, are set aside rather than written off. Plug the drive back in and they return as they were, with their tags and stars and without re-indexing. <em>0.4</em></p></div>
     <div class="card"><h3>Changed elsewhere, shown fresh</h3><p>Edit or rotate an image in another app and both the thumbnail and the full-size viewer show the new version. Thumbnails are checked the way GNOME checks them, and written so an interrupted write can't leave a broken one. <em>0.4</em></p></div>
     <div class="card"><h3>Saving is safe</h3><p>Saving an edited image keeps the tags and ratings of every copy of it. Save in place is offered only for JPEG and PNG, other formats go through Save As, and a failed save tells you. <em>0.3.2</em></p></div>
@@ -234,7 +235,15 @@ flatpak install --user https://superuser-miguel.github.io/vitrine-repo/vitrine.f
 
 <section class="wrap">
   <h2>Roadmap</h2>
-  <p class="sub">Honest about where it's headed. <strong>v0.4.0 is out now.</strong> (The stories behind the hard parts are in <a href="blog/">the Vitrine blog</a>.)</p>
+  <p class="sub">Honest about where it's headed. <strong>v0.5.0 is out now.</strong> (The stories behind the hard parts are in <a href="blog/">the Vitrine blog</a>.)</p>
+
+  <h3 class="step">Shipped in 0.5 — colour tools</h3>
+  <ul class="road">
+    <li class="done"><b>The Process view</b> — ImageMagick recipes with a live before-and-after preview, for one image or a selection.</li>
+    <li class="done"><b>Apply without risk</b> — to a new folder, beside the originals, or in place with untouched backups; tags and ratings stay with the image.</li>
+    <li class="done"><b>JPEG, PNG, WebP, AVIF and JPEG XL</b> output, and your own recipes as Lua scripts.</li>
+    <li class="done"><b>An optional add-on</b> — ImageMagick arrives only if you ask for it, from the same signed repo.</li>
+  </ul>
 
   <h3 class="step">Shipped in 0.3.1 – 0.4 — trust what's on screen</h3>
   <ul class="road">

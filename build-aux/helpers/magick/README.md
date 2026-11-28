@@ -1,7 +1,7 @@
-# ImageMagick helper (E2/E3 groundwork)
+# ImageMagick helper (the Colour Tools add-on)
 
 The colour tools' ImageMagick, packaged as a Flatpak app extension of Vitrine
-and mounted at `/app/helpers/magick`. Not wired into the app yet.
+and mounted at `/app/helpers/magick`. The Process view (0.5.0) runs it.
 
 - `io.github.superuser_miguel.Vitrine.Helper.magick.yml` — the extension
   manifest. One module; every image library comes from the GNOME 50 runtime.
