@@ -1186,29 +1186,7 @@ impl VitrineWindow {
                 let list_item = list_item.downcast_ref::<gtk::ListItem>().unwrap();
                 let cell = list_item.child().and_downcast::<VitrineGridCell>().unwrap();
                 let item = list_item.item().and_downcast::<ImageObject>().unwrap();
-                // Display synchronously; queue the load (spawned when scrolling
-                // settles) only if the thumbnail isn't already cached.
-                if cell.bind(&item, &cache) {
-                    let position = list_item.position();
-                    let mut pending = window.imp().pending.borrow_mut();
-                    // One journal entry per cell: a rebind replaces that cell's
-                    // previous entry, so the journal is bounded by the cell pool
-                    // and stays small without a count cap. The old newest-400 cap
-                    // evicted exactly the on-screen rows after a fling — GridView
-                    // binds ~200 positions ahead of the viewport, so the visible
-                    // rows are never the newest binds — leaving them permanently
-                    // blank while their thumbnails sat in the RAM cache (V-28).
-                    let entry = (cell.downgrade(), item, position);
-                    match pending
-                        .iter_mut()
-                        .find(|(w, _, _)| w.upgrade().is_some_and(|c| c == cell))
-                    {
-                        Some(slot) => *slot = entry,
-                        None => pending.push(entry),
-                    }
-                    drop(pending);
-                    window.schedule_flush();
-                }
+                window.bind_cell(&cell, item, list_item.position(), &cache);
             }
         ));
         factory.connect_unbind(|_, list_item| {
@@ -1218,6 +1196,37 @@ impl VitrineWindow {
             }
         });
         factory
+    }
+
+    /// Display `item` in `cell` synchronously; queue the load (spawned when
+    /// scrolling settles) only if the thumbnail isn't already cached.
+    fn bind_cell(
+        &self,
+        cell: &VitrineGridCell,
+        item: ImageObject,
+        position: u32,
+        cache: &crate::thumbnails::ThumbCache,
+    ) {
+        if cell.bind(&item, cache) {
+            let mut pending = self.imp().pending.borrow_mut();
+            // One journal entry per cell: a rebind replaces that cell's
+            // previous entry, so the journal is bounded by the cell pool
+            // and stays small without a count cap. The old newest-400 cap
+            // evicted exactly the on-screen rows after a fling — GridView
+            // binds ~200 positions ahead of the viewport, so the visible
+            // rows are never the newest binds — leaving them permanently
+            // blank while their thumbnails sat in the RAM cache (V-28).
+            let entry = (cell.downgrade(), item, position);
+            match pending
+                .iter_mut()
+                .find(|(w, _, _)| w.upgrade().is_some_and(|c| &c == cell))
+            {
+                Some(slot) => *slot = entry,
+                None => pending.push(entry),
+            }
+            drop(pending);
+            self.schedule_flush();
+        }
     }
 
     /// Step the icon size by `delta` levels (clamped) and rebuild the factory.
@@ -2482,6 +2491,126 @@ impl VitrineWindow {
         ));
     }
 
+    // --- rotate / flip the selection -----------------------------------------
+
+    /// Compose `op` onto every selected image's non-destructive orientation
+    /// (content-hash keyed, files untouched, exactly like the viewer's edit
+    /// card), repaint their cells, and offer the whole batch as one Undo.
+    fn orient_selection(&self, op: vitrine_engine::OrientOp) -> Rc<OrientBatch> {
+        let Some(model) = self.model() else {
+            return Rc::default();
+        };
+        let mut changes = Vec::new(); // (item, before, after)
+        let mut skipped = 0;
+        for pos in self.selected_positions() {
+            let Some(item) = model.item(pos).and_downcast::<ImageObject>() else {
+                continue;
+            };
+            if item.content_hash().is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let before = item.orientation();
+            let after = vitrine_engine::compose_orientation(before as i64, op) as i32;
+            changes.push((item, before, after));
+        }
+        if changes.is_empty() {
+            if skipped > 0 {
+                self.toast("Rotating needs the images indexed — try again in a moment");
+            }
+            return Rc::default();
+        }
+        let states: Vec<_> = changes.iter().map(|(i, _, a)| (i.clone(), *a)).collect();
+        self.write_orientations(&states);
+
+        let n = changes.len();
+        let verb = match op {
+            vitrine_engine::OrientOp::RotateCw | vitrine_engine::OrientOp::RotateCcw => "Rotated",
+            _ => "Flipped",
+        };
+        let mut title = if n == 1 {
+            format!("{verb} 1 image")
+        } else {
+            format!("{verb} {n} images")
+        };
+        if skipped > 0 {
+            title.push_str(&format!(" ({skipped} not indexed yet, skipped)"));
+        }
+        let toast = adw::Toast::builder()
+            .title(title)
+            .button_label("_Undo")
+            .use_markup(false)
+            .build();
+        let changes = Rc::new(changes);
+        toast.connect_button_clicked(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            #[strong]
+            changes,
+            move |_| window.undo_orientations(&changes)
+        ));
+        self.imp().toast_overlay.add_toast(toast);
+        changes
+    }
+
+    /// Undo one rotate/flip batch — only for images still in the state it
+    /// left them in: anything turned again since keeps its newer orientation.
+    fn undo_orientations(&self, changes: &OrientBatch) {
+        let undo: Vec<_> = changes
+            .iter()
+            .filter(|(item, _, after)| item.orientation() == *after)
+            .map(|(item, before, _)| (item.clone(), *before))
+            .collect();
+        self.write_orientations(&undo);
+    }
+
+    /// Set and persist each item's orientation, then repaint the grid cells
+    /// showing them. The viewer's per-image undo history for these images is
+    /// dropped: its states predate this change and would undo past it.
+    fn write_orientations(&self, states: &[(ImageObject, i32)]) {
+        let imp = self.imp();
+        let annotator = imp.indexer.borrow().as_ref().map(|i| i.annotator());
+        for (item, orientation) in states {
+            item.set_orientation(*orientation);
+            if let Some(annotator) = &annotator {
+                annotator.set_orientation(&item.content_hash(), *orientation as i64);
+            }
+            if let Some(viewer) = imp.viewer.borrow().as_ref() {
+                viewer.forget_edit_history(&item.file().uri());
+            }
+        }
+        self.refresh_cells(states.iter().map(|(item, _)| item));
+    }
+
+    /// Rebind the grid cells currently showing any of `items`, so a changed
+    /// orientation (a new thumbnail cache key) paints from RAM or reloads.
+    /// Rebinding the cells directly keeps the selection — emitting
+    /// items-changed on the model would drop it.
+    fn refresh_cells<'a>(&self, items: impl Iterator<Item = &'a ImageObject>) {
+        let imp = self.imp();
+        let Some(grid_view) = imp.grid_view.borrow().clone() else {
+            return;
+        };
+        let Some(model) = self.model() else { return };
+        let wanted: Vec<&ImageObject> = items.collect();
+        let mut cells = Vec::new();
+        collect_cells(grid_view.upcast_ref(), &mut cells);
+        for cell in cells {
+            let Some(item) = cell.item() else { continue };
+            if !wanted.contains(&&item) {
+                continue;
+            }
+            let position = (0..model.n_items())
+                .find(|&p| {
+                    model
+                        .item(p)
+                        .is_some_and(|o| &o == item.upcast_ref::<glib::Object>())
+                })
+                .unwrap_or(0);
+            self.bind_cell(&cell, item, position, &imp.thumb_cache);
+        }
+    }
+
     // --- process (colour tools) ----------------------------------------------
 
     /// "Process…" is offered while at least one image is selected.
@@ -2501,12 +2630,9 @@ impl VitrineWindow {
         action.set_enabled(any);
     }
 
-    /// The right-click menu of a grid image. Returns false when there is
-    /// nothing to offer (today: no add-on installed), leaving the click alone.
+    /// The right-click menu of a grid image: rotate/flip the selection, plus
+    /// "Process…" when the ImageMagick add-on is installed.
     fn show_image_menu(&self, item: &ImageObject, anchor: &gtk::Widget, x: f64, y: f64) -> bool {
-        if self.lookup_action("process").is_none() {
-            return false;
-        }
         let (Some(selection), Some(model)) = (self.imp().selection.borrow().clone(), self.model())
         else {
             return false;
@@ -2523,7 +2649,24 @@ impl VitrineWindow {
         }
 
         let menu = gio::Menu::new();
-        menu.append(Some(&gettextrs::gettext("_Process…")), Some("win.process"));
+        let orient = gio::Menu::new();
+        for (label, target) in [
+            ("Rotate _Left", "ccw"),
+            ("Rotate _Right", "cw"),
+            ("Flip _Horizontally", "h"),
+            ("Flip _Vertically", "v"),
+        ] {
+            orient.append(
+                Some(&gettextrs::gettext(label)),
+                Some(&format!("win.orient-selection::{target}")),
+            );
+        }
+        menu.append_section(None, &orient);
+        if self.lookup_action("process").is_some() {
+            let process = gio::Menu::new();
+            process.append(Some(&gettextrs::gettext("_Process…")), Some("win.process"));
+            menu.append_section(None, &process);
+        }
         let popover = gtk::PopoverMenu::from_model(Some(&menu));
         popover.set_parent(anchor);
         popover.set_has_arrow(false);
@@ -4011,6 +4154,24 @@ impl VitrineWindow {
         ));
         self.add_action(&find_duplicates);
 
+        // Rotate/flip every selected image (the grid's right-click menu).
+        let orient = gio::SimpleAction::new("orient-selection", Some(glib::VariantTy::STRING));
+        orient.connect_activate(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_, param| {
+                let op = match param.and_then(|p| p.str()) {
+                    Some("cw") => vitrine_engine::OrientOp::RotateCw,
+                    Some("ccw") => vitrine_engine::OrientOp::RotateCcw,
+                    Some("h") => vitrine_engine::OrientOp::FlipH,
+                    Some("v") => vitrine_engine::OrientOp::FlipV,
+                    _ => return,
+                };
+                let _ = window.orient_selection(op);
+            }
+        ));
+        self.add_action(&orient);
+
         // Colour tools: the action exists only with the ImageMagick add-on, so
         // its menu item (hidden-when action-missing), the right-click entry and
         // the shortcut all vanish without it.
@@ -5179,6 +5340,28 @@ impl VitrineWindow {
             );
             return;
         }
+        if let Some(rest) = what.strip_prefix("orient") {
+            // VITRINE_PROCESS=orient: rotate the first two images right through
+            // the menu's action; orient-undo then undoes the batch as its
+            // toast's Undo button would.
+            selection.select_range(0, 2, true);
+            let batch = self.orient_selection(vitrine_engine::OrientOp::RotateCw);
+            eprintln!("VDBG-ORIENT rotated={}", batch.len());
+            if rest == "-undo" {
+                glib::timeout_add_seconds_local_once(
+                    1,
+                    glib::clone!(
+                        #[weak(rename_to = window)]
+                        self,
+                        move || {
+                            window.undo_orientations(&batch);
+                            eprintln!("VDBG-ORIENT undone");
+                        }
+                    ),
+                );
+            }
+            return;
+        }
         if what == "menu" {
             // The second image, with the first two selected: a click inside
             // the selection must keep both.
@@ -5535,6 +5718,21 @@ fn sidecar_summary(written: usize, kept: usize, failed: usize) -> String {
         first.make_ascii_uppercase();
     }
     text
+}
+
+/// One rotate/flip batch from the grid: (item, orientation before, after).
+type OrientBatch = Vec<(ImageObject, i32, i32)>;
+
+/// Every `VitrineGridCell` under `widget` (the grid's realised cells).
+fn collect_cells(widget: &gtk::Widget, out: &mut Vec<VitrineGridCell>) {
+    let mut child = widget.first_child();
+    while let Some(w) = child {
+        match w.clone().downcast::<VitrineGridCell>() {
+            Ok(cell) => out.push(cell),
+            Err(w) => collect_cells(&w, out),
+        }
+        child = w.next_sibling();
+    }
 }
 
 #[cfg(test)]

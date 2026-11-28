@@ -798,6 +798,12 @@ impl VitrineViewer {
         }
     }
 
+    /// Drop `uri`'s session undo history (its orientation was changed from
+    /// outside the viewer, so the recorded states no longer lead to it).
+    pub fn forget_edit_history(&self, uri: &str) {
+        self.imp().edit_history.borrow_mut().remove(uri);
+    }
+
     /// Undo/Redo follow `item`'s own history (call on every image change).
     fn sync_history_buttons(&self, item: &ImageObject) {
         let (can_undo, can_redo) = history_sensitivity(
