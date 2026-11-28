@@ -81,6 +81,6 @@ modules:
       # tagged). Local testing can swap in {type: dir, path: ..}.
       - type: git
         url: https://github.com/superuser-miguel/vitrine.git
-        tag: v0.4.1
-        commit: 1219fb9b501af55ffb0482c7d2193ee684430106
+        tag: v0.5.0
+        commit: e398444e113589b27163d319fcaf79cd3b424561
       - cargo-sources.json
