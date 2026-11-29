@@ -16,7 +16,8 @@
 use std::collections::HashMap;
 
 /// The starter set (§16.4: gThumb's Enhance / Adjust Colours / Equalize, plus
-/// levels, local contrast, noise reduction, sharpen, grayscale and convert). Compiled in, so the colour tools are
+/// levels, local contrast, noise reduction, sharpen, blur background, grayscale
+/// and convert). Compiled in, so the colour tools are
 /// useful with zero scripting; a user recipe with the same `name` replaces one.
 pub const STARTER: &[(&str, &str)] = &[
     ("enhance", include_str!("../../../data/recipes/enhance.lua")),
@@ -38,6 +39,10 @@ pub const STARTER: &[(&str, &str)] = &[
         include_str!("../../../data/recipes/reduce-noise.lua"),
     ),
     ("sharpen", include_str!("../../../data/recipes/sharpen.lua")),
+    (
+        "blur-background",
+        include_str!("../../../data/recipes/blur-background.lua"),
+    ),
     (
         "grayscale",
         include_str!("../../../data/recipes/grayscale.lua"),
@@ -69,6 +74,71 @@ pub enum ParamKind {
         options: Vec<(String, String)>,
     },
     Bool,
+    /// A shape the user drags on the preview picture. The default (a
+    /// [`ParamValue::Region`]) carries where it starts and its shape.
+    Region,
+}
+
+/// A shape on the picture: left, top, width and height as shares (0–1) of the
+/// picture as the recipe sees it (stored rotation and crop already applied),
+/// so the same region means the same place on the preview copy and the
+/// full-size file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Region {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// An ellipse inscribed in the box; otherwise the box itself.
+    pub ellipse: bool,
+}
+
+impl Region {
+    /// The smallest side a region may have, as a share of the picture.
+    pub const MIN: f64 = 0.02;
+
+    /// The name scripts see and declare: `"ellipse"` or `"rect"`.
+    pub fn shape(&self) -> &'static str {
+        if self.ellipse {
+            "ellipse"
+        } else {
+            "rect"
+        }
+    }
+
+    /// Whether every number is usable and the box lies inside the picture.
+    pub fn is_inside(&self) -> bool {
+        let ok = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
+        ok(self.x)
+            && ok(self.y)
+            && ok(self.w)
+            && ok(self.h)
+            && self.w > 0.0
+            && self.h > 0.0
+            && self.x + self.w <= 1.0 + 1e-9
+            && self.y + self.h <= 1.0 + 1e-9
+    }
+
+    /// The nearest region that lies inside the picture and is at least
+    /// [`Region::MIN`] on a side: the size is clamped first, then the box is
+    /// pushed back in. `None` if a number is not finite.
+    pub fn clamped(self) -> Option<Region> {
+        if ![self.x, self.y, self.w, self.h]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let w = self.w.clamp(Self::MIN, 1.0);
+        let h = self.h.clamp(Self::MIN, 1.0);
+        Some(Region {
+            x: self.x.clamp(0.0, 1.0 - w),
+            y: self.y.clamp(0.0, 1.0 - h),
+            w,
+            h,
+            ellipse: self.ellipse,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +147,7 @@ pub enum ParamValue {
     Int(i64),
     Text(String),
     Bool(bool),
+    Region(Region),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +171,10 @@ pub struct RawParam {
     pub step: Option<f64>,
     pub default: Option<ParamValue>,
     pub options: Vec<(String, String)>,
+    /// A region's `shape = "ellipse" | "rect"`.
+    pub shape: Option<String>,
+    /// A region's `default = { x =, y =, w =, h = }`.
+    pub region: Option<(f64, f64, f64, f64)>,
 }
 
 fn is_key(s: &str) -> bool {
@@ -128,7 +203,7 @@ pub fn check_params(raw: Vec<RawParam>) -> Result<Vec<Param>, String> {
             .filter(|l| !l.trim().is_empty())
             .unwrap_or_else(|| key.clone());
         let kind_name = r.kind.ok_or(format!(
-            "param `{key}`: `type` is missing (float, int, enum or bool)"
+            "param `{key}`: `type` is missing (float, int, enum, bool or region)"
         ))?;
         let (kind, default) = match kind_name.as_str() {
             "float" | "int" => {
@@ -202,9 +277,46 @@ pub fn check_params(raw: Vec<RawParam>) -> Result<Vec<Param>, String> {
                 };
                 (ParamKind::Bool, ParamValue::Bool(d))
             }
+            "region" => {
+                if out.iter().any(|p| p.kind == ParamKind::Region) {
+                    return Err(format!(
+                        "param `{key}`: a recipe can have one region for now"
+                    ));
+                }
+                let ellipse = match r.shape.as_deref() {
+                    None | Some("ellipse") => true,
+                    Some("rect") => false,
+                    Some(other) => {
+                        return Err(format!(
+                            "param `{key}`: unknown shape `{other}` (ellipse or rect)"
+                        ))
+                    }
+                };
+                if r.default.is_some() {
+                    return Err(format!(
+                        "param `{key}`: a region's `default` is {{ x =, y =, w =, h = }}"
+                    ));
+                }
+                let (x, y, w, h) = r.region.unwrap_or((0.25, 0.25, 0.5, 0.5));
+                let region = Region {
+                    x,
+                    y,
+                    w,
+                    h,
+                    ellipse,
+                };
+                if !region.is_inside() || w < Region::MIN || h < Region::MIN {
+                    return Err(format!(
+                        "param `{key}`: the default region must lie inside the picture \
+                         (x, y, w, h are shares from 0 to 1, at least {} wide and high)",
+                        Region::MIN
+                    ));
+                }
+                (ParamKind::Region, ParamValue::Region(region))
+            }
             other => {
                 return Err(format!(
-                    "param `{key}`: unknown type `{other}` (float, int, enum or bool)"
+                    "param `{key}`: unknown type `{other}` (float, int, enum, bool or region)"
                 ))
             }
         };
@@ -220,7 +332,8 @@ pub fn check_params(raw: Vec<RawParam>) -> Result<Vec<Param>, String> {
 
 /// The values `args` will see: every declared parameter exactly once, in range.
 /// Missing or wrong-typed values fall back to the default; numbers are clamped,
-/// ints rounded, unknown enum values replaced by the default. The UI can hand in
+/// ints rounded, unknown enum values replaced by the default, regions pushed
+/// back inside the picture. The UI can hand in
 /// anything and the script still gets something it declared.
 pub fn coerce(params: &[Param], given: &HashMap<String, ParamValue>) -> Vec<(String, ParamValue)> {
     params
@@ -246,6 +359,10 @@ pub fn coerce(params: &[Param], given: &HashMap<String, ParamValue>) -> Vec<(Str
                     ParamValue::Text(v.clone())
                 }
                 (ParamKind::Bool, Some(ParamValue::Bool(b))) => ParamValue::Bool(*b),
+                (ParamKind::Region, Some(ParamValue::Region(r))) => match r.clamped() {
+                    Some(r) => ParamValue::Region(r),
+                    None => p.default.clone(),
+                },
                 _ => p.default.clone(),
             };
             (p.key.clone(), v)
@@ -386,6 +503,85 @@ mod tests {
             coerce(&p, &HashMap::new())[1].1,
             ParamValue::Int(100),
             "missing = default"
+        );
+    }
+
+    fn region(key: &str) -> RawParam {
+        RawParam {
+            key: Some(key.into()),
+            kind: Some("region".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_region_is_declared_checked_and_kept_inside_the_picture() {
+        // no shape, no default: an ellipse over the middle
+        let p = check_params(vec![region("area")]).unwrap();
+        assert_eq!(p[0].kind, ParamKind::Region);
+        assert_eq!(
+            p[0].default,
+            ParamValue::Region(Region {
+                x: 0.25,
+                y: 0.25,
+                w: 0.5,
+                h: 0.5,
+                ellipse: true
+            })
+        );
+        let mut rect = region("area");
+        rect.shape = Some("rect".into());
+        rect.region = Some((0.0, 0.5, 1.0, 0.5));
+        let p = check_params(vec![rect]).unwrap();
+        assert!(matches!(p[0].default, ParamValue::Region(r) if !r.ellipse && r.y == 0.5));
+
+        let err = |r: RawParam| check_params(vec![r]).unwrap_err();
+        let mut bad = region("a");
+        bad.shape = Some("star".into());
+        assert!(err(bad).contains("unknown shape"));
+        let mut bad = region("a");
+        bad.region = Some((0.8, 0.0, 0.5, 0.5));
+        assert!(err(bad).contains("inside the picture"));
+        let mut bad = region("a");
+        bad.region = Some((0.1, 0.1, f64::NAN, 0.5));
+        assert!(err(bad).contains("inside the picture"));
+        let mut bad = region("a");
+        bad.default = Some(ParamValue::Num(1.0));
+        assert!(err(bad).contains("x =, y =, w =, h ="));
+        assert!(check_params(vec![region("a"), region("b")])
+            .unwrap_err()
+            .contains("one region"));
+
+        // whatever the UI hands back is pushed inside; nonsense is the default
+        let given = |r: Region| {
+            let g: HashMap<_, _> = [("area".to_string(), ParamValue::Region(r))].into();
+            match coerce(&p, &g)[0].1 {
+                ParamValue::Region(r) => r,
+                _ => unreachable!(),
+            }
+        };
+        let dragged_off = given(Region {
+            x: 0.9,
+            y: -0.2,
+            w: 0.4,
+            h: 0.001,
+            ellipse: true,
+        });
+        assert_eq!(
+            (dragged_off.x, dragged_off.y, dragged_off.w, dragged_off.h),
+            (0.6, 0.0, 0.4, Region::MIN)
+        );
+        assert!(dragged_off.ellipse, "the shape the user chose is kept");
+        let nonsense = given(Region {
+            x: f64::NAN,
+            y: 0.0,
+            w: 0.5,
+            h: 0.5,
+            ellipse: true,
+        });
+        assert!(
+            !nonsense.ellipse && nonsense.y == 0.5,
+            "falls back to the default"
         );
     }
 

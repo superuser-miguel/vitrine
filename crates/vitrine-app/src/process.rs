@@ -440,6 +440,25 @@ impl ProcessView {
             });
             row.set_header(header.as_ref());
         });
+        // The shape on the picture was moved or resized: that is the current
+        // recipe's region control changing, like a slider.
+        let weak = Rc::downgrade(&view);
+        view.compare.connect_region_changed(move |region| {
+            let Some(view) = weak.upgrade() else { return };
+            let Some(info) = view.current_info() else {
+                return;
+            };
+            let Some(param) = info.params.iter().find(|p| p.kind == ParamKind::Region) else {
+                return;
+            };
+            view.values
+                .borrow_mut()
+                .entry(key_of(&info))
+                .or_default()
+                .insert(param.key.clone(), ParamValue::Region(region));
+            view.settings_changed();
+        });
+
         let weak = Rc::downgrade(&view);
         view.reset.connect_clicked(move |_| {
             if let Some(view) = weak.upgrade() {
@@ -959,7 +978,8 @@ impl ProcessView {
     }
 
     /// Dev aid (`VITRINE_RECIPE=<name>[:key=value,…]`): choose a recipe by name
-    /// and set some of its controls, as if by hand.
+    /// and set some of its controls, as if by hand. A region is written
+    /// `x/y/w/h` or `x/y/w/h/rect`.
     pub fn choose_for_dev(self: &Rc<Self>, spec: &str) {
         let (name, settings) = spec.split_once(':').unwrap_or((spec, ""));
         let found = {
@@ -981,10 +1001,11 @@ impl ProcessView {
             let value = match v {
                 "true" => ParamValue::Bool(true),
                 "false" => ParamValue::Bool(false),
-                _ => v
-                    .parse::<f64>()
-                    .map(ParamValue::Num)
-                    .unwrap_or_else(|_| ParamValue::Text(v.to_string())),
+                _ => region_for_dev(v).unwrap_or_else(|| {
+                    v.parse::<f64>()
+                        .map(ParamValue::Num)
+                        .unwrap_or_else(|_| ParamValue::Text(v.to_string()))
+                }),
             };
             given.insert(k.to_string(), value);
         }
@@ -1032,6 +1053,7 @@ impl ProcessView {
             "The built-in recipes could not be loaded.",
         ));
         clear(&self.controls);
+        self.compare.set_region(None);
         self.command.set_label("");
         self.reset.set_sensitive(false);
         self.update_apply();
@@ -1052,6 +1074,12 @@ impl ProcessView {
 
         clear(&self.controls);
         let settings = self.settings(&info);
+        // A region control is also the shape on the picture.
+        self.compare
+            .set_region(settings.iter().find_map(|(_, value)| match value {
+                ParamValue::Region(region) => Some(*region),
+                _ => None,
+            }));
         for (param, (_, value)) in info.params.iter().zip(settings) {
             self.controls.append(&self.control_for(&info, param, value));
         }
@@ -1177,7 +1205,60 @@ impl ProcessView {
                 row.append(&switch);
                 row.upcast()
             }
+            ParamKind::Region => {
+                // The shape itself is on the picture; here, which shape it is.
+                let ellipse = !matches!(value, ParamValue::Region(r) if !r.ellipse);
+                let dropdown = gtk::DropDown::from_strings(&[
+                    &gettextrs::gettext("Ellipse"),
+                    &gettextrs::gettext("Rectangle"),
+                ]);
+                dropdown.set_selected(if ellipse { 0 } else { 1 });
+                dropdown.set_valign(gtk::Align::Center);
+                dropdown.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+                    name.upcast_ref()
+                ])]);
+                let weak = Rc::downgrade(self);
+                dropdown.connect_selected_notify(move |dropdown| {
+                    let Some(view) = weak.upgrade() else { return };
+                    // The shape as it is now on the picture, in the other form.
+                    let Some(region) = view.current_region() else {
+                        return;
+                    };
+                    let region = recipes::Region {
+                        ellipse: dropdown.selected() == 0,
+                        ..region
+                    };
+                    view.compare.set_region(Some(region));
+                    store(ParamValue::Region(region));
+                });
+                let hint = gtk::Label::builder()
+                    .label(gettextrs::gettext(
+                        "Drag the shape on the picture to move it, or one of its handles to resize it.",
+                    ))
+                    .xalign(0.0)
+                    .wrap(true)
+                    .css_classes(["dim-label", "caption"])
+                    .build();
+                let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                top.append(&name);
+                top.append(&dropdown);
+                let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                column.append(&top);
+                column.append(&hint);
+                column.upcast()
+            }
         }
+    }
+
+    /// The current recipe's region, where its control stands now.
+    fn current_region(&self) -> Option<recipes::Region> {
+        let info = self.current_info()?;
+        self.settings(&info)
+            .into_iter()
+            .find_map(|(_, value)| match value {
+                ParamValue::Region(region) => Some(region),
+                _ => None,
+            })
     }
 
     /// Reset: the current recipe's controls back to what it declared.
@@ -1271,6 +1352,26 @@ fn dump_for_dev(proxy: &std::path::Path, after: &gtk::gdk::Texture, args: &[Stri
     let _ = std::fs::copy(proxy, dir.join("proxy.png"));
     let _ = after.save_to_png(dir.join("after.png"));
     let _ = std::fs::write(dir.join("args.txt"), args.join("\n"));
+}
+
+/// A region as the dev aid writes it: `x/y/w/h`, an ellipse, or `x/y/w/h/rect`.
+fn region_for_dev(text: &str) -> Option<ParamValue> {
+    let parts: Vec<&str> = text.split('/').collect();
+    let ellipse = match parts.as_slice() {
+        [_, _, _, _] => true,
+        [_, _, _, _, shape] => *shape != "rect",
+        _ => return None,
+    };
+    let n: Vec<f64> = parts[..4].iter().filter_map(|p| p.parse().ok()).collect();
+    (n.len() == 4).then(|| {
+        ParamValue::Region(recipes::Region {
+            x: n[0],
+            y: n[1],
+            w: n[2],
+            h: n[3],
+            ellipse,
+        })
+    })
 }
 
 fn clear(container: &gtk::Box) {

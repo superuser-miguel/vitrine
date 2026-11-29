@@ -261,6 +261,11 @@ impl ScriptHost {
         vitrine.set("api_version", API_VERSION).map_err(err)?;
         globals.set("vitrine", &vitrine).map_err(err)?;
         globals.set("_G", Value::Nil).map_err(err)?;
+        // The helpers written in Lua (`vitrine.in_region`).
+        lua.load(include_str!("prelude.lua"))
+            .set_name("=vitrine")
+            .exec()
+            .map_err(err)?;
 
         Ok(ScriptHost {
             lua,
@@ -558,6 +563,15 @@ impl ScriptHost {
                 ParamValue::Int(i) => table.set(key, i),
                 ParamValue::Text(t) => table.set(key, t),
                 ParamValue::Bool(b) => table.set(key, b),
+                // { x, y, w, h, shape }: shares of the picture, and its shape
+                ParamValue::Region(region) => self.lua.create_table().and_then(|t| {
+                    t.set("x", region.x)?;
+                    t.set("y", region.y)?;
+                    t.set("w", region.w)?;
+                    t.set("h", region.h)?;
+                    t.set("shape", region.shape())?;
+                    table.set(key, t)
+                }),
             };
             r.map_err(|e| err(e.to_string()))?;
         }
@@ -663,11 +677,25 @@ fn read_params(t: &Table) -> mlua::Result<Vec<crate::recipes::RawParam>> {
                 _ => None,
             })
         };
+        let mut region = None;
         let default = match p.get::<Value>("default")? {
             Value::Integer(n) => Some(ParamValue::Int(n)),
             Value::Number(n) => Some(ParamValue::Num(n)),
             Value::String(s) => Some(ParamValue::Text(s.to_string_lossy().to_string())),
             Value::Boolean(b) => Some(ParamValue::Bool(b)),
+            // a region's default: { x =, y =, w =, h = }; a missing or
+            // non-numeric field becomes NaN, which the check refuses
+            Value::Table(d) => {
+                let field = |k: &str| -> mlua::Result<f64> {
+                    Ok(match d.get::<Value>(k)? {
+                        Value::Integer(n) => n as f64,
+                        Value::Number(n) => n,
+                        _ => f64::NAN,
+                    })
+                };
+                region = Some((field("x")?, field("y")?, field("w")?, field("h")?));
+                None
+            }
             _ => None,
         };
         let mut options = Vec::new();
@@ -700,6 +728,8 @@ fn read_params(t: &Table) -> mlua::Result<Vec<crate::recipes::RawParam>> {
             step: num("step")?,
             default,
             options,
+            shape: p.get("shape")?,
+            region,
         });
     }
     Ok(out)
@@ -929,6 +959,95 @@ mod tests {
         assert_eq!(a, ["-modulate", "200", "-gamma", "0.5", "x", "true"]);
     }
 
+    /// A region parameter reaches `args` as `{ x, y, w, h, shape }`, and
+    /// `vitrine.in_region` turns it into a masked blend of the given arguments.
+    #[test]
+    fn a_region_reaches_the_script_and_in_region_masks_with_it() {
+        let host = host_with(
+            r#"
+            vitrine.register_filter {
+              name = "Spot",
+              params = {
+                { key = "area", type = "region", shape = "rect", default = { x = 0.1, y = 0.2, w = 0.3, h = 0.4 } },
+                { key = "out", type = "bool", default = false },
+                { key = "soft", type = "float", min = 0, max = 50, default = 0 },
+              },
+              args = function(p)
+                local a = p.area
+                if p.soft == 50 then
+                  return { string.format("%g %g %g %g %s", a.x, a.y, a.w, a.h, a.shape) }
+                end
+                return vitrine.in_region(a, { "-negate" }, { outside = p.out, feather = p.soft })
+              end,
+            }
+            "#,
+        );
+        use crate::recipes::Region;
+        // the declared default, as plain numbers and a shape name
+        assert_eq!(
+            host.filter_args(0, &vals(&[("soft", ParamValue::Num(50.0))]))
+                .unwrap(),
+            ["0.1 0.2 0.3 0.4 rect"]
+        );
+        // inside a rectangle, hard edge: white where the change shows
+        let a = host.filter_args(0, &HashMap::new()).unwrap();
+        let text = a.join(" ");
+        assert!(text.starts_with(
+            "-set option:vitrine:w %w -set option:vitrine:h %h ( +clone -negate ) ( -clone 0"
+        ));
+        assert!(text.contains(
+            "-fill black -colorize 100 -fill white -draw rectangle %[fx:w*0.1],%[fx:h*0.2] %[fx:w*0.4],%[fx:h*0.6] -alpha off -resize"
+        ));
+        assert!(text.ends_with("-resize %[vitrine:w]x%[vitrine:h]! ) -compose over -composite"));
+        assert!(!text.contains("-blur"), "no feather, no blur");
+        // outside an ellipse the user dragged, soft edge
+        let a = host
+            .filter_args(
+                0,
+                &vals(&[
+                    (
+                        "area",
+                        ParamValue::Region(Region {
+                            x: 0.5,
+                            y: 0.0,
+                            w: 0.5,
+                            h: 1.0,
+                            ellipse: true,
+                        }),
+                    ),
+                    ("out", ParamValue::Bool(true)),
+                    ("soft", ParamValue::Num(5.0)),
+                ]),
+            )
+            .unwrap()
+            .join(" ");
+        assert!(a.contains(
+            "-fill white -colorize 100 -fill black -draw ellipse %[fx:w*0.75],%[fx:h*0.5] %[fx:w*0.25],%[fx:h*0.5] 0,360 -alpha off -blur 0x%[fx:min(w,h)*0.05]"
+        ));
+    }
+
+    /// A misuse of `in_region` is reported as the recipe's own mistake.
+    #[test]
+    fn in_region_refuses_what_is_not_a_region_or_a_list() {
+        for (call, want) in [
+            ("vitrine.in_region(0.5, {})", "region parameter's value"),
+            (
+                "vitrine.in_region({ x = 0, y = 0, w = 2, h = 1 }, {})",
+                "region parameter's value",
+            ),
+            ("vitrine.in_region(R, '-blur')", "list of magick arguments"),
+            ("vitrine.in_region(R, {}, { feather = -1 })", "from 0 to 50"),
+            ("vitrine.in_region(R, {}, 3)", "table of options"),
+        ] {
+            let host = host_with(&format!(
+                r#"local R = {{ x = 0, y = 0, w = 1, h = 1 }}
+                   vitrine.register_filter {{ name = "Bad", args = function() return {call} end }}"#
+            ));
+            let e = host.filter_args(0, &HashMap::new()).unwrap_err();
+            assert!(e.message.contains(want), "{call}: {}", e.message);
+        }
+    }
+
     #[test]
     fn bad_declarations_name_the_script_and_recipe() {
         let host = ScriptHost::new().unwrap();
@@ -1119,6 +1238,49 @@ mod tests {
             ),
             ("Reduce noise", vec!["-wavelet-denoise", "5%"]),
             ("Sharpen", vec!["-unsharp", "0x1+1+0.02"]),
+            (
+                "Blur background",
+                vec![
+                    "-set",
+                    "option:vitrine:w",
+                    "%w",
+                    "-set",
+                    "option:vitrine:h",
+                    "%h",
+                    "(",
+                    "+clone",
+                    "-resize",
+                    "%[fx:min(w,h)>1500?25:100]%",
+                    "-blur",
+                    "0x%[fx:min(w,h)*0.008]",
+                    "-resize",
+                    "%[vitrine:w]x%[vitrine:h]!",
+                    ")",
+                    "(",
+                    "-clone",
+                    "0",
+                    "-resize",
+                    "%[fx:min(w,h)>1500?25:100]%",
+                    "-fill",
+                    "white",
+                    "-colorize",
+                    "100",
+                    "-fill",
+                    "black",
+                    "-draw",
+                    "ellipse %[fx:w*0.5],%[fx:h*0.5] %[fx:w*0.25],%[fx:h*0.3] 0,360",
+                    "-alpha",
+                    "off",
+                    "-blur",
+                    "0x%[fx:min(w,h)*0.04]",
+                    "-resize",
+                    "%[vitrine:w]x%[vitrine:h]!",
+                    ")",
+                    "-compose",
+                    "over",
+                    "-composite",
+                ],
+            ),
             ("Grayscale", vec!["-grayscale", "Rec709Luma"]),
             ("Convert", vec!["-quality", "90"]),
         ];
@@ -1192,6 +1354,26 @@ mod tests {
                     ParamKind::Bool => {
                         cases.push(vals(&[(&p.key, ParamValue::Bool(true))]));
                         cases.push(vals(&[(&p.key, ParamValue::Bool(false))]));
+                    }
+                    ParamKind::Region => {
+                        // both shapes; the whole picture and the smallest corner
+                        for (x, y, w, h, ellipse) in [
+                            (0.0, 0.0, 1.0, 1.0, true),
+                            (0.0, 0.0, 1.0, 1.0, false),
+                            (0.98, 0.98, 0.02, 0.02, true),
+                            (0.98, 0.98, 0.02, 0.02, false),
+                        ] {
+                            cases.push(vals(&[(
+                                &p.key,
+                                ParamValue::Region(crate::recipes::Region {
+                                    x,
+                                    y,
+                                    w,
+                                    h,
+                                    ellipse,
+                                }),
+                            )]));
+                        }
                     }
                 }
             }

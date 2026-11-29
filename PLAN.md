@@ -188,7 +188,7 @@ the fly to thumbnails, which would break priority 2.
 
 | Tier | What | Trust | Status |
 |---|---|---|---|
-| **E1 — Lua scripts** | `register_sort`; `register_filter` (colour-tool recipes, G7) | Trusted user configuration, like a shell alias. Guardrails, not armour: text chunks only, no `io`/`os`/`load`/`require`, ~1M instructions and 64 MiB per call | Shipped |
+| **E1 — Lua scripts** | `register_sort`; `register_filter` (colour-tool recipes, G7). A recipe declares its controls and the host draws them: `float`, `int`, `enum`, `bool`, and `region` (an ellipse or rectangle dragged on the Process preview, handed to `args` as shares of the picture). `vitrine.in_region(region, args, options)` applies any magick arguments only inside or outside that shape | Trusted user configuration, like a shell alias. Guardrails, not armour: text chunks only, no `io`/`os`/`load`/`require`, ~1M instructions and 64 MiB per call | Shipped |
 | **E2 — Helpers** | External tools as Flatpak extensions `…Vitrine.Helper.<name>`, mounted at `/app/helpers/<name>`, built and signed into `vitrine-repo` beside the app | Contained: a `policy.xml` allow-list plus `flatpak-spawn --sandbox` per job (no network, only its input and output) | Slot shipped in 0.4.1; ImageMagick published |
 | **E3 — Colour tools** | gThumb's Enhance / Adjust / Equalize as ImageMagick recipes in a Process view | As E2 | Groundwork G0–G7 done (no UI yet): stored edits as magick arguments, the batch runner, `register_filter` + 7 starter recipes. Next: the Process view |
 | **E4 — WASM** | Untrusted or compute-heavy plugins (auto-tagging, embeddings) | The only tier for code from strangers | Not scheduled |
