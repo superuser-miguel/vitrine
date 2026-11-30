@@ -49,10 +49,14 @@ pub fn detect(root: &Path) -> Helpers {
 }
 
 /// Starts a helper in its own sandbox, one per run (PLAN §3.9, E2): through the
-/// Flatpak portal, with no network, the input exposed read-only and only the
-/// output folder writable. Everything else the user owns stays out of reach,
-/// whatever a recipe or a crafted file asks for (G4 verified this from the
-/// installed app; policy.xml limits what magick itself will do).
+/// Flatpak portal, with no network and no view of the user's files at all.
+/// The picture it reads comes in on its standard input, opened by Vitrine, and
+/// the one folder it can write is a scratch folder in Vitrine's own cache.
+///
+/// Paths are deliberately not handed over (V-52): a folder picked in the file
+/// chooser is a document-portal path (`/run/user/<uid>/doc/…`), the helper's
+/// sandbox has no such mount, and `--sandbox-expose-path` on one is dropped
+/// without an error. (policy.xml limits what magick itself will do.)
 pub struct Sandboxed {
     pub binary: PathBuf,
 }
@@ -65,7 +69,9 @@ impl Sandboxed {
     }
 
     /// The full argv, program first (tested; [`Spawn::command`] builds it).
-    pub fn argv(&self, args: &[OsString], input: &Path, outdir: Option<&Path>) -> Vec<OsString> {
+    /// `writable` must be a real path of the app's own (its cache), never a
+    /// portal one.
+    pub fn argv(&self, args: &[OsString], writable: Option<&Path>) -> Vec<OsString> {
         let mut v: Vec<OsString> = vec![
             "flatpak-spawn".into(),
             "--sandbox".into(),
@@ -74,12 +80,9 @@ impl Sandboxed {
             // (bwrap: "Can't chdir"); every path handed over is absolute.
             "--directory=/".into(),
         ];
-        let mut ro = OsString::from("--sandbox-expose-path-ro=");
-        ro.push(input);
-        v.push(ro);
-        if let Some(out) = outdir {
+        if let Some(folder) = writable {
             let mut rw = OsString::from("--sandbox-expose-path=");
-            rw.push(out);
+            rw.push(folder);
             v.push(rw);
         }
         v.push(self.binary.clone().into());
@@ -89,8 +92,8 @@ impl Sandboxed {
 }
 
 impl vitrine_engine::batch::Spawn for Sandboxed {
-    fn command(&self, args: &[OsString], input: &Path, outdir: Option<&Path>) -> Command {
-        let argv = self.argv(args, input, outdir);
+    fn command(&self, args: &[OsString], writable: Option<&Path>) -> Command {
+        let argv = self.argv(args, writable);
         let mut c = Command::new(&argv[0]);
         c.args(&argv[1..]);
         c
@@ -110,17 +113,13 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn sandboxed_exposes_only_the_input_and_the_output_folder() {
+    fn sandboxed_exposes_only_the_scratch_folder() {
         let s = Sandboxed {
             binary: PathBuf::from("/app/helpers/magick/bin/magick"),
         };
-        let a: Vec<OsString> = vec![
-            "/p/a b.jpg".into(),
-            "-auto-orient".into(),
-            "/out/x.jpg".into(),
-        ];
+        let a: Vec<OsString> = vec!["-".into(), "-auto-orient".into(), "/cache/x.jpg".into()];
         let v: Vec<String> = s
-            .argv(&a, Path::new("/p/a b.jpg"), Some(Path::new("/out")))
+            .argv(&a, Some(Path::new("/cache")))
             .iter()
             .map(|o| o.to_string_lossy().into_owned())
             .collect();
@@ -131,19 +130,18 @@ mod tests {
                 "--sandbox",
                 "--no-network",
                 "--directory=/",
-                "--sandbox-expose-path-ro=/p/a b.jpg",
-                "--sandbox-expose-path=/out",
+                "--sandbox-expose-path=/cache",
                 "/app/helpers/magick/bin/magick",
-                "/p/a b.jpg",
+                "-",
                 "-auto-orient",
-                "/out/x.jpg"
+                "/cache/x.jpg"
             ]
         );
-        // measuring: nothing writable
-        let v = s.argv(&a[..1], Path::new("/p/a b.jpg"), None);
+        // measuring: nothing exposed at all
+        let v = s.argv(&a[..1], None);
         assert!(!v
             .iter()
-            .any(|o| o.to_string_lossy().starts_with("--sandbox-expose-path=")));
+            .any(|o| o.to_string_lossy().contains("expose-path")));
     }
 
     #[test]

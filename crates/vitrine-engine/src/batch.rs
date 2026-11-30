@@ -16,13 +16,20 @@
 //!   Save does. The runner never touches the database itself (one writer, PLAN §2).
 //!
 //! How `magick` is started is the caller's business ([`Spawn`]): the tests run the
-//! host binary, the app wraps it in `flatpak-spawn --sandbox` with only the input
-//! and the destination exposed.
+//! host binary, the app wraps it in `flatpak-spawn --sandbox`.
+//!
+//! **`magick` is never handed a path to one of the user's files** (V-52). A
+//! folder picked in the file chooser is a document-portal path, which a helper's
+//! sub-sandbox cannot see and Flatpak will not expose to it, silently. So the
+//! runner opens the source itself and gives it to magick as standard input, has
+//! magick write into a scratch folder of the caller's ([`Job::scratch`], a real
+//! path), and then copies the result into the destination itself.
 
 use crate::hash::blake3_file;
 use crate::magick::edit_args;
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -101,6 +108,9 @@ pub struct Job {
     pub keep_metadata: bool,
     /// Files processed at once (the wireframe: two).
     pub workers: usize,
+    /// A folder of the caller's own that magick may write (the app's cache):
+    /// each result is written here first and then copied into the destination.
+    pub scratch: PathBuf,
 }
 
 /// What happened to one file.
@@ -136,16 +146,17 @@ impl Outcome {
 
 /// How to start `magick`. `args` is everything after the program name.
 pub trait Spawn: Sync {
-    /// `input` is read, `outdir` (if any) written; a sandboxing spawner exposes just
-    /// those: read-only for the input, read-write only for the output folder.
-    fn command(&self, args: &[OsString], input: &Path, outdir: Option<&Path>) -> Command;
+    /// The picture to read arrives on the command's standard input (`-` in
+    /// `args`), never as a path. `writable`, if any, is the one folder magick
+    /// writes into; a sandboxing spawner exposes that and nothing else.
+    fn command(&self, args: &[OsString], writable: Option<&Path>) -> Command;
 }
 
 /// Run a `magick` binary directly (tests, or a host without Flatpak).
 pub struct Direct(pub PathBuf);
 
 impl Spawn for Direct {
-    fn command(&self, args: &[OsString], _input: &Path, _outdir: Option<&Path>) -> Command {
+    fn command(&self, args: &[OsString], _writable: Option<&Path>) -> Command {
         let mut c = Command::new(&self.0);
         c.args(args);
         c
@@ -153,6 +164,9 @@ impl Spawn for Direct {
 }
 
 const TEMP_PREFIX: &str = ".vitrine-partial-";
+
+/// magick's name for "read the picture from standard input".
+const STDIN: &str = "-";
 
 /// Is `name` one of the runner's temp files (for cleanup and for scans to skip)?
 pub fn is_temp_name(name: &str) -> bool {
@@ -204,10 +218,12 @@ fn display_size(spawn: &dyn Spawn, source: &Path) -> Result<(u32, u32), String> 
         "identify".into(),
         "-format".into(),
         "%w %h %[orientation]\\n".into(),
-        source.as_os_str().into(),
+        STDIN.into(),
     ];
+    let file = File::open(source).map_err(|e| format!("couldn't open it: {e}"))?;
     let out = spawn
-        .command(&args, source, None) // measuring only: nothing writable
+        .command(&args, None) // measuring only: nothing writable
+        .stdin(Stdio::from(file))
         .output()
         .map_err(|e| format!("couldn't start magick: {e}"))?;
     if !out.status.success() {
@@ -253,8 +269,8 @@ fn first_line(stderr: &[u8]) -> String {
     line.split(" `").next().unwrap_or(line).to_string()
 }
 
-/// Run a recipe once for the Process view's preview: `magick <input> <recipe…>
-/// <output>`, nothing else. `input` is the small copy the view already shows
+/// Run a recipe once for the Process view's preview: `magick - <recipe…>
+/// <output>` with `input` on standard input, nothing else. `input` is the small copy the view already shows
 /// (the stored rotation and crop are in its pixels), so no geometry is added.
 /// `output` must be a `.png` in a folder the spawner may write; it is written
 /// with fast compression, which changes the file's size and never its pixels.
@@ -268,15 +284,16 @@ pub fn preview(
     recipe: &[String],
     output: &Path,
 ) -> Result<(), String> {
-    let mut args: Vec<OsString> = vec![input.as_os_str().into()];
+    let mut args: Vec<OsString> = vec![STDIN.into()];
     args.extend(recipe.iter().map(OsString::from));
     args.push("-define".into());
     args.push("png:compression-level=1".into());
     args.push(output.as_os_str().into());
     let _ = std::fs::remove_file(output);
+    let file = File::open(input).map_err(|e| format!("couldn't open the preview copy: {e}"))?;
     let out = spawn
-        .command(&args, input, output.parent())
-        .stdin(Stdio::null())
+        .command(&args, output.parent())
+        .stdin(Stdio::from(file))
         .output()
         .map_err(|e| format!("couldn't start magick: {e}"))?;
     if !out.status.success() {
@@ -340,12 +357,18 @@ fn process(
     if !src.is_file() {
         return read_err("not found".into());
     }
+    // Opened here, by the caller's own process: magick reads it as its
+    // standard input and never sees where it lives.
+    let source_file = match File::open(src) {
+        Ok(f) => f,
+        Err(e) => return read_err(format!("couldn't open it: {e}")),
+    };
     let (stem, src_ext) = split_name(src);
     let ext = job.format.ext(&src_ext).to_ascii_lowercase();
     let src_dir = src.parent().unwrap_or(Path::new(".")).to_path_buf();
 
     // geometry first: a file magick can't even measure is a read failure
-    let mut args: Vec<OsString> = vec![src.as_os_str().into()];
+    let mut args: Vec<OsString> = vec![STDIN.into()];
     let geometry = if job.include_edits && (item.orientation != 1 || item.crop.is_some()) {
         let (w, h) = match display_size(spawn, src) {
             Ok(d) => d,
@@ -401,14 +424,25 @@ fn process(
             (src_dir.clone(), target, Some(b))
         }
     };
-    let temp = out_dir.join(format!(
-        "{TEMP_PREFIX}{}-{seq}-{stem}.{ext}",
-        std::process::id()
-    ));
-    args.push(temp.as_os_str().into());
+    // magick writes into the scratch folder; the finished result is then
+    // copied to a hidden temp name in the destination and renamed into place.
+    let temp_name = format!("{TEMP_PREFIX}{}-{seq}-{stem}.{ext}", std::process::id());
+    let scratch = job.scratch.join(&temp_name);
+    let temp = out_dir.join(&temp_name);
+    if let Err(e) = std::fs::create_dir_all(&job.scratch) {
+        if let Some(b) = &backup {
+            std::fs::remove_file(b).ok();
+        }
+        return write_err(format!("couldn't create the working folder: {e}"));
+    }
+    args.push(scratch.as_os_str().into());
 
-    let result = spawn.command(&args, src, Some(&out_dir)).output();
+    let result = spawn
+        .command(&args, Some(&job.scratch))
+        .stdin(Stdio::from(source_file))
+        .output();
     let cleanup = |reason: String, read: bool| {
+        std::fs::remove_file(&scratch).ok();
         std::fs::remove_file(&temp).ok();
         // The original is still in place, so its copy would only be clutter.
         if let Some(b) = &backup {
@@ -449,10 +483,17 @@ fn process(
             }
         }
     }
-    match std::fs::metadata(&temp) {
+    match std::fs::metadata(&scratch) {
         Ok(m) if m.len() > 0 => {}
         _ => return cleanup("magick wrote nothing".into(), false),
     }
+    // Into the destination under the hidden name first, so the real name only
+    // ever appears on a complete file. (A rename can't do this step: the
+    // scratch folder and a portal folder are different mounts.)
+    if let Err(e) = std::fs::copy(&scratch, &temp) {
+        return cleanup(format!("couldn't write the result: {e}"), false);
+    }
+    std::fs::remove_file(&scratch).ok();
     if let Err(e) = std::fs::rename(&temp, &final_path) {
         return cleanup(format!("couldn't move the result into place: {e}"), false);
     }
@@ -569,6 +610,94 @@ mod tests {
             include_edits: true,
             keep_metadata: true,
             workers: 2,
+            scratch: work_folder(),
+        }
+    }
+
+    /// The folder magick writes into, one per test process.
+    fn work_folder() -> PathBuf {
+        std::env::temp_dir().join(format!("vitrine-g6-work-{}", std::process::id()))
+    }
+
+    /// Starts magick like [`Direct`], and keeps what it was asked to run.
+    struct Recording(PathBuf, Mutex<Vec<Vec<String>>>);
+
+    impl Spawn for Recording {
+        fn command(&self, args: &[OsString], writable: Option<&Path>) -> Command {
+            let mut line: Vec<String> = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            line.push(format!(
+                "writable={}",
+                writable
+                    .map(|w| w.display().to_string())
+                    .unwrap_or_default()
+            ));
+            self.1.lock().unwrap().push(line);
+            Direct(self.0.clone()).command(args, writable)
+        }
+    }
+
+    /// V-52: a helper in its own sandbox cannot see a folder the user picked in
+    /// the file chooser, so magick must never be given a path to the source or
+    /// the destination: the source arrives on standard input and the only
+    /// folder it writes is the caller's scratch one.
+    #[test]
+    fn magick_is_never_handed_a_path_to_the_users_files() {
+        let Some(m) = magick() else {
+            eprintln!("SKIPPED: no magick");
+            return;
+        };
+        let dir = scratch("nopaths");
+        let src = dir.join("pictures");
+        std::fs::create_dir_all(&src).unwrap();
+        let a = src.join("a.jpg");
+        image(&a, 64, 48, 3);
+        let mut turned = item(&a);
+        turned.orientation = 6; // also measured first, with `identify`
+        let work = dir.join("work");
+        for destination in [
+            Destination::Folder(dir.join("out")),
+            Destination::Beside {
+                suffix: "-edit".into(),
+            },
+            Destination::Replace {
+                backups: Backups::Beside,
+            },
+        ] {
+            let mut j = job(vec![turned.clone()], destination.clone());
+            j.scratch = work.clone();
+            let spawn = Recording(m.clone(), Mutex::new(Vec::new()));
+            let out = run(&j, &spawn, &AtomicBool::new(false), &|_, _| {});
+            assert!(
+                matches!(out[0], Outcome::Done { .. }),
+                "{destination:?}: {:?}",
+                out[0]
+            );
+            let lines = spawn.1.lock().unwrap();
+            assert_eq!(lines.len(), 2, "identify, then the run");
+            for line in lines.iter() {
+                let (writable, args) = line.split_last().unwrap();
+                assert!(
+                    args.iter().any(|a| a == "-"),
+                    "reads standard input: {args:?}"
+                );
+                for arg in args {
+                    let p = Path::new(arg);
+                    assert!(
+                        !p.is_absolute() || p.starts_with(&work),
+                        "{destination:?}: magick was handed {arg}"
+                    );
+                }
+                assert!(
+                    *writable == "writable=" || *writable == format!("writable={}", work.display()),
+                    "{writable}"
+                );
+            }
+            // nothing is left in the scratch folder, nor a temp anywhere
+            assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+            assert!(temps_left(&dir).is_empty());
         }
     }
 
@@ -650,6 +779,7 @@ mod tests {
                 include_edits: true,
                 keep_metadata: true,
                 workers: 2,
+                scratch: work_folder(),
             };
             let out = run(
                 &job,

@@ -1133,6 +1133,54 @@ observed in use. The same write is also non-atomic, and failures are silent.
 
 ## Tier 4 — Open questions.
 
+### V-52 · Colour tools can't read a folder opened through the file chooser · `MEASURED` · **FIXED** 2026-11-30 (unreleased; in 0.5.0) — verified headless through a portal path, owner to confirm on the real folder
+
+Reported by the owner 2026-11-30: Process → Apply on an image in a folder
+outside Pictures gave "0 saved, 1 couldn't be read", with magick's `unable to
+open image '/run/user/1000/doc/<id>/…/FINAL_4K_jpeg.png': No such file or
+directory`. The file name is not involved; every file in such a folder fails.
+
+**Cause.** The helper runs under `flatpak-spawn --sandbox` and is shown its
+input with `--sandbox-expose-path-ro=<path>` (`helpers.rs`, `Sandboxed::argv`).
+A folder picked in the file chooser is a document-portal path. The helper's
+sub-sandbox has no `/run/user/<uid>/doc` (it holds only `.flatpak`,
+`flatpak-info`, `p11-kit`), and Flatpak drops the expose request for such a
+path without an error. Measured from the installed 0.5.0, Flatpak 1.18.4:
+
+| Given to the helper | `~/Pictures/…` | `/run/user/1000/doc/…` |
+|---|---|---|
+| `--sandbox-expose-path-ro=<file>` | works | No such file |
+| `--sandbox-expose-path-ro=<folder>` | works | No such file |
+| `--forward-fd=3 --forward-fd=4`, `magick fd:3 … png:fd:4` | works | works (read, and write into the portal folder) |
+| stdin / stdout | works | works |
+
+**Why it shipped.** The preview works on portal folders, because it runs on a
+copy in the app's own cache folder. Every automated Apply run used a real path
+(`~/Pictures`, or a folder shared with `--filesystem=`), never a portal one.
+
+**Fix.** magick is never handed a path to the user's files. The runner opens
+the source and gives it to magick as standard input (`-`); magick writes into
+a scratch folder in the app's own cache (`…/cache/vitrine/process-apply`, a
+real path, the only thing exposed to the helper); the runner copies the
+result to a hidden temp name in the destination and renames it into place, as
+before. Measuring (`identify`) and the preview read standard input too.
+File descriptors 3/4 (`fd:3`, `png:fd:4`) also worked, but passing them from
+`std::process::Command` needs `pre_exec` (unsafe); standard input needs
+nothing. All eight formats the helper reads were checked through stdin in its
+sandbox (JPEG, PNG, WebP, AVIF, JPEG XL, TIFF, JP2, HEIC).
+
+**Checks.** Engine test `magick_is_never_handed_a_path_to_the_users_files`
+(every destination; fails if any argument is an absolute path outside the
+scratch folder). `build-aux/headless.sh --portal DIR` opens a folder through
+the document portal as the file chooser would; with the Devel build: to a new
+folder, 2 of 2 saved; Replace, 2 of 2 saved with byte-identical backups in
+`Originals`; a real path still works; no temp files left.
+
+> `flatpak run --file-forwarding` is not usable from the headless script: with
+> its private runtime dir Flatpak hands the app the host-side document path,
+> which does not exist inside the sandbox. `--portal` exports the folder with
+> `flatpak document-export` and passes the in-sandbox path instead.
+
 ### V-15 · `Adwaita-CRITICAL: Page 'Viewer' is not in the navigation stack` · `CONFIRMED` · **FIXED — verified in use** (0 CRITICAL across 4 runs)
 
 > **Root cause found 2026-07-20.** `window.rs:2727` branched on

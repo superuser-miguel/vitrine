@@ -8,13 +8,19 @@
 # Foresight's build-aux/selftest-headless.sh (same gotchas, same cleanup).
 #
 # Usage:
-#   build-aux/headless.sh [--app ID] [--share DIR]... [--env K=V]... [--size WxH] [-- APP ARGS]
+#   build-aux/headless.sh [--app ID] [--share DIR]... [--env K=V]... [--portal DIR] [--size WxH] [-- APP ARGS]
 #
 #   --app ID     the installed app to run; defaults to the release id (house
 #                rule for tools that drive an installed app). For dev work pass
 #                io.github.superuser_miguel.Vitrine.Devel
 #   --share DIR  give the app this folder for the run (fixtures), read-write
 #   --env K=V    set in the app's environment (VITRINE_SHOT=…, VITRINE_* hooks)
+#   --portal DIR open this folder the way the file chooser hands one over: it
+#                is exported through the document portal and the app gets
+#                /run/user/<uid>/doc/<id>/<name> as its last argument, with no
+#                other access to it. Do NOT --share the same folder. Helper
+#                features must be checked this way (V-52): a real path proves
+#                nothing about a folder the user picked.
 #   APP ARGS     e.g. a folder to open
 #
 # Example (screenshot of a fixture folder with the dev build):
@@ -34,11 +40,13 @@ SIZE=1280x800
 NL="
 "
 FLAGS=""
+PORTAL=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --app) APP="$2"; shift 2 ;;
         --share) FLAGS="$FLAGS--filesystem=$2$NL"; shift 2 ;;
         --env) FLAGS="$FLAGS--env=$2$NL"; shift 2 ;;
+        --portal) PORTAL="$2"; shift 2 ;;
         --size) SIZE="$2"; shift 2 ;;
         --) shift; break ;;
         *) echo "unknown option $1 (see the header of $0)" >&2; exit 2 ;;
@@ -71,7 +79,7 @@ trap cleanup EXIT
 
 export XDG_RUNTIME_DIR="$WORK/run"
 printf '%s' "$FLAGS" >"$WORK/flags"
-export HEADLESS_FLAGS="$WORK/flags" HEADLESS_SIZE="$SIZE"
+export HEADLESS_FLAGS="$WORK/flags" HEADLESS_SIZE="$SIZE" HEADLESS_PORTAL="$PORTAL"
 unset DISPLAY WAYLAND_DISPLAY
 
 # Not `exec`: the trap has to outlive the run.
@@ -92,6 +100,18 @@ dbus-run-session -- sh -c '
         sleep 0.1
     done
     status=0
+    # --portal: export the folder to the app on the document portal of this session
+    # and hand over the path the app sees. (`flatpak run --file-forwarding`
+    # would do the export too, but with a private runtime dir it passes the
+    # host-side path, which does not exist inside the sandbox.)
+    if [ -n "$HEADLESS_PORTAL" ]; then
+        exported=$(flatpak document-export --app="$1" -r -w -d "$HEADLESS_PORTAL") || {
+            echo "could not export $HEADLESS_PORTAL through the document portal" >&2
+            exit 1
+        }
+        id=$(basename "$(dirname "$exported")")
+        set -- "$@" "/run/user/$(id -u)/doc/$id/$(basename "$HEADLESS_PORTAL")"
+    fi
     # "$@" is the app id and its arguments; put the per-run options in front.
     count=$#
     while IFS= read -r flag; do set -- "$@" "$flag"; done <"$HEADLESS_FLAGS"

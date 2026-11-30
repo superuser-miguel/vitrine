@@ -524,6 +524,9 @@ impl ProcessView {
         self.update_apply();
         let targets = self.targets.borrow().clone();
         let replaced = matches!(choice.destination, Destination::Replace { .. });
+        // One run at a time (`applying`), so whatever is in the scratch folder
+        // is what an interrupted earlier run left.
+        let _ = std::fs::remove_dir_all(apply_dir());
         let job = batch::Job {
             items: targets
                 .iter()
@@ -540,6 +543,9 @@ impl ProcessView {
             include_edits: choice.include_edits,
             keep_metadata: choice.keep_metadata,
             workers: 2,
+            // Beside the preview's folder, not in it: that one is emptied
+            // whenever another image is previewed.
+            scratch: apply_dir(),
         };
         let sources: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
         let progress = Progress::present(&self.page, &sources);
@@ -1009,10 +1015,15 @@ impl ProcessView {
             };
             given.insert(k.to_string(), value);
         }
-        self.values.borrow_mut().insert(key_of(&info), given);
+        let key = key_of(&info);
+        self.values.borrow_mut().insert(key.clone(), given);
         *self.current.borrow_mut() = None;
         self.list
             .select_row(self.list.row_at_index(position as i32).as_ref());
+        // Selecting the row that is already selected says nothing: show it here.
+        if self.current.borrow().is_none() {
+            self.show_recipe(key);
+        }
     }
 
     /// Dev aid (`VITRINE_STRIP=<n>`): preview the n-th image of the strip
@@ -1340,6 +1351,13 @@ fn preview_dir() -> PathBuf {
     glib::user_cache_dir()
         .join("vitrine")
         .join("process-preview")
+}
+
+/// Where a run's results are written before they are copied into place: the
+/// app's own cache, a real path the helper's sandbox can be shown. The
+/// destination itself may be a portal folder, which it cannot (V-52).
+fn apply_dir() -> PathBuf {
+    glib::user_cache_dir().join("vitrine").join("process-apply")
 }
 
 /// Dev aid: with `VITRINE_PREVIEW_DUMP=<dir>`, keep each shown preview's
