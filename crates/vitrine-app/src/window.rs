@@ -2630,8 +2630,11 @@ impl VitrineWindow {
         action.set_enabled(any);
     }
 
-    /// The right-click menu of a grid image: rotate/flip the selection, plus
-    /// "Process…" when the ImageMagick add-on is installed.
+    /// The right-click menu of a grid image. With two or more images selected
+    /// it starts with a row of four icon buttons that rotate or flip the whole
+    /// selection (one image is turned in the viewer, which has undo and redo
+    /// for it); "Process…" follows when the ImageMagick add-on is installed.
+    /// Returns false when there is nothing to offer, leaving the click alone.
     fn show_image_menu(&self, item: &ImageObject, anchor: &gtk::Widget, x: f64, y: f64) -> bool {
         let (Some(selection), Some(model)) = (self.imp().selection.borrow().clone(), self.model())
         else {
@@ -2647,25 +2650,37 @@ impl VitrineWindow {
         if !selection.is_selected(position) {
             selection.select_item(position, true);
         }
+        let several = selection.selection().size() >= 2;
+        let process = self.lookup_action("process").is_some();
+        if !several && !process {
+            return false;
+        }
 
         let menu = gio::Menu::new();
-        let orient = gio::Menu::new();
-        for (label, target) in [
-            ("Rotate _Left", "ccw"),
-            ("Rotate _Right", "cw"),
-            ("Flip _Horizontally", "h"),
-            ("Flip _Vertically", "v"),
-        ] {
-            orient.append(
-                Some(&gettextrs::gettext(label)),
-                Some(&format!("win.orient-selection::{target}")),
-            );
+        if several {
+            // The viewer's edit card uses the same four icons.
+            let row = gio::Menu::new();
+            for (label, target, icon) in [
+                ("Rotate Left", "ccw", "object-rotate-left-symbolic"),
+                ("Rotate Right", "cw", "object-rotate-right-symbolic"),
+                ("Flip Horizontally", "h", "object-flip-horizontal-symbolic"),
+                ("Flip Vertically", "v", "object-flip-vertical-symbolic"),
+            ] {
+                let item = gio::MenuItem::new(
+                    Some(&gettextrs::gettext(label)),
+                    Some(&format!("win.orient-selection::{target}")),
+                );
+                item.set_attribute_value("verb-icon", Some(&icon.to_variant()));
+                row.append_item(&item);
+            }
+            let section = gio::MenuItem::new_section(None, &row);
+            section.set_attribute_value("display-hint", Some(&"horizontal-buttons".to_variant()));
+            menu.append_item(&section);
         }
-        menu.append_section(None, &orient);
-        if self.lookup_action("process").is_some() {
-            let process = gio::Menu::new();
-            process.append(Some(&gettextrs::gettext("_Process…")), Some("win.process"));
-            menu.append_section(None, &process);
+        if process {
+            let section = gio::Menu::new();
+            section.append(Some(&gettextrs::gettext("_Process…")), Some("win.process"));
+            menu.append_section(None, &section);
         }
         let popover = gtk::PopoverMenu::from_model(Some(&menu));
         popover.set_parent(anchor);
@@ -2678,13 +2693,25 @@ impl VitrineWindow {
             let popover = popover.clone();
             glib::idle_add_local_once(move || popover.unparent());
         });
-        popover.popup();
-        if crate::debug::enabled() {
-            eprintln!(
-                "VDBG-PROCESS menu position={position} selected={}",
-                selection.selection().size()
-            );
-        }
+        // Popped up on the next turn of the loop, not here: a menu with
+        // sections shown in the same turn it was built is given less height
+        // than it needs (short by its separator), and then scrolls with its
+        // first row cut off.
+        let size = selection.selection().size();
+        glib::idle_add_local_once(move || {
+            popover.popup();
+            if crate::debug::enabled() {
+                glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+                    let (_, natural, _, _) = popover.measure(gtk::Orientation::Vertical, -1);
+                    eprintln!(
+                        "VDBG-MENU position={position} selected={size} rotate_row={several} \
+                         height={} natural={natural} fits={}",
+                        popover.height(),
+                        popover.height() >= natural
+                    );
+                });
+            }
+        });
         true
     }
 
@@ -4910,7 +4937,8 @@ impl VitrineWindow {
             );
         }
         // Dev aid: VITRINE_PROCESS=<n> selects the first n images and opens the
-        // Process view; VITRINE_PROCESS=menu opens the right-click menu instead.
+        // Process view; VITRINE_PROCESS=menu (two selected) or menu1 (one) opens
+        // the right-click menu instead.
         if let Ok(what) = std::env::var("VITRINE_PROCESS") {
             glib::timeout_add_seconds_local_once(
                 1,
@@ -5362,11 +5390,18 @@ impl VitrineWindow {
             }
             return;
         }
-        if what == "menu" {
-            // The second image, with the first two selected: a click inside
-            // the selection must keep both.
-            selection.select_range(0, 2, true);
-            let item = selection.item(1).and_downcast::<ImageObject>();
+        if what == "menu" || what == "menu1" {
+            // "menu": the second image, with the first two selected (a click
+            // inside the selection must keep both; the rotate row is offered).
+            // "menu1": one image, which gets no rotate row.
+            let on = if what == "menu" {
+                selection.select_range(0, 2, true);
+                1
+            } else {
+                selection.select_item(0, true);
+                0
+            };
+            let item = selection.item(on).and_downcast::<ImageObject>();
             let shown =
                 item.is_some_and(|item| self.show_image_menu(&item, view.upcast_ref(), 60.0, 60.0));
             eprintln!("VDBG-PROCESS menu shown={shown}");
