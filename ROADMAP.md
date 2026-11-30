@@ -3,7 +3,7 @@
 *The short, living answer to "what are we building, and what comes next?"
 `PLAN.md` holds how Vitrine is built and why; this file holds what comes next and
 the order. "PLAN §N" below refers to the archived journal, `docs/history/PLAN-2026-07.md`. Re-read this before picking the next piece of work. Update it when
-a release ships or a decision changes. Last revised 2026-11-27, at v0.5.0. PLAN.md rewritten 2026-11-19; this file is next.*
+a release ships or a decision changes. Last revised 2026-11-30, at v0.6.0. PLAN.md rewritten 2026-11-19; this file is next.*
 
 ---
 
@@ -75,6 +75,7 @@ They don't change between releases.
 | 0.3.2 | 2026-10-08 | The review's data-safety set: Save keeps duplicates' annotations and never writes the wrong format (V-32–34), phantom catalog drops, the stuck banner, the Lua lock (V-35–37), viewer undo/prefetch (V-38), the scale fixes (V-39). Shipped with hand checks deferred to the soak checklist (owner's notes). |
 | 0.4.0 | 2026-11-18 | The index knows "offline": unreachable files parked, not sentinelled (V-40); `Reappeared` (V-41); mount-aware reconcile (V-42); thumbnail and viewer invalidation by mtime (V-43, V-44, V-49); navigation lifecycle (V-45–47); schema v7 (V-48); the dead portal rows retired (V-50, owner's call). |
 | 0.4.1 | 2026-11-19 | The add-on slot for helpers (`…Vitrine.Helper`, mounted at `/app/helpers`) and helper detection: groundwork G2 for the ImageMagick colour tools. No visible change. |
+| 0.6.0 | 2026-11-30 | **Colour tools, second round.** A `region` control: an ellipse or rectangle dragged on the Process preview, declared by a recipe and drawn by the host, with `vitrine.in_region` to apply any magick arguments only inside or outside it. Three recipes: Blur background (on the region), Local contrast (CLAHE on lightness), Reduce noise (wavelet). Rotate and flip for a selection of two or more from the grid's right-click menu, one Undo per batch. **Fixed V-52:** Apply could not read any folder opened through the file chooser (a portal path the helper's sandbox cannot see); magick now gets the picture on standard input and is handed no path to the user's files. |
 | 0.5.0 | 2026-11-27 | **Colour tools** (E3, ahead of its slot): the Process view on the ImageMagick add-on. Seven recipes plus `vitrine.register_filter`, a live before/after preview, Apply to a new folder / beside / in place with backups, JPEG/PNG/WebP/AVIF/JPEG XL output, "Adjust Colours…" in the viewer. A damaged file is reported, never saved. |
 
 **Known debt (code review, 2026-10-06; full list in the vault note):** see §5

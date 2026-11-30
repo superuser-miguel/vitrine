@@ -48,6 +48,22 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.6.0" date="2026-11-30">
+      <description>
+        <p>
+          A shape you drag on the picture, three new colour-tool recipes,
+          rotate and flip for a whole selection, and a fix for Apply on folders
+          opened through the file chooser.
+        </p>
+        <ul>
+          <li>Fixed: Process… → Apply reported "couldn't be read" for every image in a folder outside Pictures. It now works on any folder you open.</li>
+          <li>Blur background: drag an ellipse or rectangle over the subject and everything else is blurred, or flip it to hide a face or a number plate.</li>
+          <li>Local contrast brings out detail in flat or hazy areas without shifting the colours. Reduce noise smooths grain from low light.</li>
+          <li>In the grid, right-click a selection of two or more images to rotate or flip them all, with one Undo for the batch.</li>
+          <li>For recipe authors: a "region" control that puts a shape on the preview, and vitrine.in_region to apply any ImageMagick operation only inside or outside it.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-11-27">
       <description>
         <p>

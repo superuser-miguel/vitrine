@@ -1133,7 +1133,7 @@ observed in use. The same write is also non-atomic, and failures are silent.
 
 ## Tier 4 — Open questions.
 
-### V-52 · Colour tools can't read a folder opened through the file chooser · `MEASURED` · **FIXED** 2026-11-30 (unreleased; in 0.5.0) — verified headless through a portal path, owner to confirm on the real folder
+### V-52 · Colour tools can't read a folder opened through the file chooser · `MEASURED` · **FIXED** in 0.6.0 (2026-11-30; present in 0.5.0) — verified headless through a portal path, owner to confirm on the real folder
 
 Reported by the owner 2026-11-30: Process → Apply on an image in a folder
 outside Pictures gave "0 saved, 1 couldn't be read", with magick's `unable to
